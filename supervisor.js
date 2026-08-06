@@ -863,15 +863,27 @@ const LIGAR_BOT_HORARIOS = String(process.env.LIGAR_BOT_HORARIOS || "")
   .map((h) => h.trim())
   .filter(Boolean);
 
-// Marca em disco do dia em que a ligada automatica ja foi resolvida. So em
-// memoria nao bastaria: o supervisor reinicia junto com o Windows, e uma marca
-// perdida faria ele religar um bot que voce tinha desligado de proposito.
-function caminhoDaMarcaDeLigada() {
-  return (
-    process.env.ARQUIVO_LIGADA_AUTOMATICA ||
-    path.join(path.dirname(LOG_FILE), "ultima-ligada-automatica.txt")
-  );
-}
+// ============================================================
+// HORARIOS QUE SOBREVIVEM AO PC DORMIR
+// ============================================================
+//
+// A comparacao nao pode ser com o minuto exato. Com a maquina dormindo os
+// timers do Node nao correm, entao o minuto 08:00 pode simplesmente nunca
+// existir para este processo. Foi o que aconteceu em 06/08/2026: o PC dormiu
+// as 22:54, acordou as 10:02, e nesse intervalo o bot passou 19h parado e a
+// rodada do motor das 09:00 se perdeu junto, sem nenhum aviso.
+//
+// A regra passou a ser "ja passou do horario e ainda nao cuidei dele hoje", e
+// a marca fica em disco, nao so em memoria: o supervisor reinicia junto com o
+// Windows, e uma marca perdida faria ele desfazer o que voce decidiu, por
+// exemplo religando um bot que voce desligou de proposito.
+const ARQUIVO_MARCA_LIGADA =
+  process.env.ARQUIVO_LIGADA_AUTOMATICA ||
+  path.join(path.dirname(LOG_FILE), "ultima-ligada-automatica.txt");
+
+const ARQUIVO_MARCA_MOTOR =
+  process.env.ARQUIVO_RODADA_MOTOR ||
+  path.join(path.dirname(LOG_FILE), "ultima-rodada-motor.txt");
 
 function diaDeHoje(d = new Date()) {
   return [
@@ -881,24 +893,28 @@ function diaDeHoje(d = new Date()) {
   ].join("-");
 }
 
-function ligadaJaResolvidaHoje() {
+// Guardamos so o horario mais recente: como sempre olhamos o horario mais
+// tarde que ja venceu, os anteriores do mesmo dia nunca precisam ser lembrados.
+function horarioJaCuidadoHoje(arquivo, horario) {
   try {
-    const marca = fs.readFileSync(caminhoDaMarcaDeLigada(), "utf8").trim();
-    return marca.startsWith(diaDeHoje());
+    const marca = fs.readFileSync(arquivo, "utf8").trim();
+    return marca.startsWith(`${diaDeHoje()} ${horario}`);
   } catch {
     return false;
   }
 }
 
-function marcarLigadaResolvida(detalhe) {
+function marcarHorarioCuidado(arquivo, horario, detalhe) {
   try {
     fs.writeFileSync(
-      caminhoDaMarcaDeLigada(),
-      `${diaDeHoje()} ${detalhe} em ${agora()}\n`,
+      arquivo,
+      `${diaDeHoje()} ${horario} ${detalhe} em ${agora()}\n`,
       "utf8",
     );
   } catch (erro) {
-    log(`aviso ao gravar a marca da ligada automatica: ${erro?.message || erro}`);
+    log(
+      `aviso ao gravar a marca em ${path.basename(arquivo)}: ${erro?.message || erro}`,
+    );
   }
 }
 
@@ -913,16 +929,16 @@ function minutosDoHorario(hhmm) {
   return horas * 60 + minutos;
 }
 
-// O horario de ligar mais tarde que ja passou hoje, ou null se nenhum passou.
-function horarioDeLigarJaVencido(d = new Date()) {
+// O horario mais tarde da lista que ja passou hoje, ou null se nenhum passou.
+function horarioJaVencido(horarios, d = new Date()) {
   const agoraEmMinutos = d.getHours() * 60 + d.getMinutes();
   let vencido = null;
   let vencidoEmMinutos = -1;
 
-  for (const hhmm of LIGAR_BOT_HORARIOS) {
+  for (const hhmm of horarios) {
     const min = minutosDoHorario(hhmm);
     if (min === null) {
-      log(`ligar automatico: horario invalido ignorado ("${hhmm}")`);
+      log(`horario invalido ignorado ("${hhmm}")`);
       continue;
     }
     if (min <= agoraEmMinutos && min > vencidoEmMinutos) {
@@ -934,12 +950,37 @@ function horarioDeLigarJaVencido(d = new Date()) {
   return vencido;
 }
 
-async function conferirLigadaAutomatica(gatilho) {
-  const horario = horarioDeLigarJaVencido();
-  if (!horario) return; // ainda nao deu a hora hoje
-  if (ligadaJaResolvidaHoje()) return; // o dia de hoje ja foi resolvido
+// Quantos minutos o horario ja passou. Serve para separar a rodada na hora
+// certa (atraso de segundos) da recuperacao de uma que se perdeu.
+function atrasoDoHorario(horario, d = new Date()) {
+  const min = minutosDoHorario(horario);
+  if (min === null) return 0;
+  return d.getHours() * 60 + d.getMinutes() - min;
+}
 
-  // Sem marcar o dia: o motor religa o bot no fim, e se ele falhar a proxima
+// Quantos minutos faltam para o proximo horario da lista ainda hoje, ou null
+// se nao houver mais nenhum.
+function minutosAteOProximo(horarios, d = new Date()) {
+  const agoraEmMinutos = d.getHours() * 60 + d.getMinutes();
+  let menor = null;
+
+  for (const hhmm of horarios) {
+    const min = minutosDoHorario(hhmm);
+    if (min === null) continue;
+    if (min > agoraEmMinutos && (menor === null || min - agoraEmMinutos < menor)) {
+      menor = min - agoraEmMinutos;
+    }
+  }
+
+  return menor;
+}
+
+async function conferirLigadaAutomatica(gatilho) {
+  const horario = horarioJaVencido(LIGAR_BOT_HORARIOS);
+  if (!horario) return; // ainda nao deu a hora hoje
+  if (horarioJaCuidadoHoje(ARQUIVO_MARCA_LIGADA, horario)) return;
+
+  // Sem marcar: o motor religa o bot no fim, e se ele falhar a proxima
   // checagem ainda tenta.
   if (motorRodando) {
     log(`ligar automatico ${horario}: motor rodando, deixo o motor religar`);
@@ -947,14 +988,14 @@ async function conferirLigadaAutomatica(gatilho) {
   }
 
   if (botEstaVivo()) {
-    marcarLigadaResolvida(`bot ja estava ligado no horario ${horario}`);
+    marcarHorarioCuidado(ARQUIVO_MARCA_LIGADA, horario, "bot ja estava ligado");
     log(`ligar automatico ${horario}: o bot ja estava ligado`);
     return;
   }
 
-  // Marca antes de ligar: o dia so pode ser resolvido uma vez. Assim um
-  // desligar manual seu depois disso continua valendo ate amanha.
-  marcarLigadaResolvida(`ligada automatica do horario ${horario} (${gatilho})`);
+  // Marca antes de ligar: o horario de hoje so pode ser resolvido uma vez.
+  // Assim um desligar manual seu depois disso continua valendo ate amanha.
+  marcarHorarioCuidado(ARQUIVO_MARCA_LIGADA, horario, `ligada automatica (${gatilho})`);
   log(`ligar automatico: subindo o bot (horario ${horario}, ${gatilho})`);
 
   try {
@@ -1000,6 +1041,53 @@ function agendarLigarBot() {
   setInterval(() => conferir("checagem de minuto"), 60000);
 }
 
+// Rodada perdida colada na proxima nao compensa: o motor derruba o bot, abre
+// o banco e te manda um resumo. Fazer isso duas vezes com poucos minutos de
+// diferenca so gera barulho, entao a perdida cede o lugar para a proxima.
+const MOTOR_PULA_SE_PROXIMA_EM_MINUTOS = 60;
+
+// Atraso de ate 2 minutos ainda conta como "na hora": e a folga da checagem
+// por minuto. Acima disso e recuperacao de uma rodada que se perdeu.
+const MOTOR_ATRASO_TOLERADO_MINUTOS = 2;
+
+async function conferirMotor(gatilho) {
+  const horario = horarioJaVencido(MOTOR_HORARIOS);
+  if (!horario) return; // ainda nao deu a hora hoje
+  if (horarioJaCuidadoHoje(ARQUIVO_MARCA_MOTOR, horario)) return;
+  if (motorRodando) return;
+
+  const atraso = atrasoDoHorario(horario);
+  const ehRecuperacao = atraso > MOTOR_ATRASO_TOLERADO_MINUTOS;
+
+  if (ehRecuperacao) {
+    const proxima = minutosAteOProximo(MOTOR_HORARIOS);
+
+    if (proxima !== null && proxima <= MOTOR_PULA_SE_PROXIMA_EM_MINUTOS) {
+      marcarHorarioCuidado(
+        ARQUIVO_MARCA_MOTOR,
+        horario,
+        `pulada, a proxima era em ${proxima}min`,
+      );
+      log(
+        `motor: pulo a rodada de ${horario} (perdida ha ${atraso}min), a proxima e em ${proxima}min`,
+      );
+      return;
+    }
+  }
+
+  // Marca antes de rodar: se o motor falhar no meio, nao queremos que a
+  // checagem do minuto seguinte tente de novo em loop. A falha ja te avisa
+  // por conta propria.
+  marcarHorarioCuidado(ARQUIVO_MARCA_MOTOR, horario, `rodada (${gatilho})`);
+
+  const origem = ehRecuperacao
+    ? `recuperando a rodada de ${horario} (perdida ha ${atraso}min)`
+    : `agendado ${horario}`;
+
+  log(`motor: disparando pelo horario ${horario} (${gatilho})`);
+  await rodarMotor(origem);
+}
+
 function agendarMotor() {
   if (!MOTOR_HORARIOS.length) {
     log("motor: nenhum horario configurado (MOTOR_HORARIOS vazio)");
@@ -1007,21 +1095,15 @@ function agendarMotor() {
   }
 
   log(`motor: horarios configurados -> ${MOTOR_HORARIOS.join(", ")}`);
-  let ultimoDisparo = "";
 
   // Checagem por minuto em vez de um timer longo: sobrevive a mudanca de
   // horario, horario de verao e ao computador voltar de suspensao.
+  //
+  // De proposito NAO conferimos na subida do supervisor, ao contrario da
+  // ligada do bot: assim o bot sobe primeiro e o motor o encontra ligado,
+  // devolvendo-o ligado no fim. Custa no maximo um minuto de espera.
   setInterval(() => {
-    const d = new Date();
-    const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-    const marca = `${d.toDateString()} ${hhmm}`;
-
-    if (!MOTOR_HORARIOS.includes(hhmm)) return;
-    if (marca === ultimoDisparo) return;
-
-    ultimoDisparo = marca;
-    log(`motor: disparando pelo horario ${hhmm}`);
-    rodarMotor(`agendado ${hhmm}`).catch((erro) =>
+    conferirMotor("checagem de minuto").catch((erro) =>
       log(`motor: erro inesperado - ${erro?.message || erro}`),
     );
   }, 60000);
