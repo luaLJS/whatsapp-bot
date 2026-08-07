@@ -1338,9 +1338,67 @@ async function telefoneDeQuemMandou(sock, msg) {
   return { telefone: null, jidParaResposta: jid };
 }
 
+// Contas brasileiras registradas antes do 9o digito chegam com 12 digitos
+// (55 + DDD + 8) em vez de 13. Quem entrega assim e o proprio WhatsApp, que
+// devolve o numero como ele foi registrado. Nao e erro nosso e nao da para
+// desligar do nosso lado.
+//
+// Sem completar aqui, o numero de quem responde nunca casa com o do cadastro
+// (silver.profiles, que sempre tem o 9), e o estrago e todo silencioso:
+//   - o opt-out e gravado num numero que o envio nunca consulta, entao a
+//     pessoa pede para parar e continua recebendo campanha;
+//   - o bloqueio "conversou recentemente" tambem nao pega;
+//   - uma resposta aprovada por voce e recusada como "numero invalido", por
+//     causa dos 13 digitos exigidos em normalizarNumero.
+//
+// So mexemos em CELULAR: 8 digitos comecando entre 6 e 9. Telefone fixo
+// comeca entre 2 e 5 e nao leva o 9, entao fica como esta.
+function completarNonoDigitoBrasil(digitos) {
+  if (typeof digitos !== "string") return digitos;
+  if (digitos.length !== 12 || !digitos.startsWith("55")) return digitos;
+
+  const ddd = digitos.slice(2, 4);
+  const local = digitos.slice(4);
+
+  if (!/^[6-9]/.test(local)) return digitos;
+
+  return `55${ddd}9${local}`;
+}
+
+// As duas formas do mesmo numero, com e sem o 9. Serve para as consultas:
+// registros gravados ANTES desta correcao ficaram sem o 9, e um opt-out
+// antigo nao pode deixar de valer so porque agora escrevemos certo.
+function variantesDoTelefone(phone) {
+  const digitos = String(phone || "").replace(/\D/g, "");
+  if (!digitos) return [];
+
+  const variantes = new Set([digitos]);
+  const completo = completarNonoDigitoBrasil(digitos);
+  variantes.add(completo);
+
+  if (
+    completo.length === 13 &&
+    completo.startsWith("55") &&
+    completo[4] === "9"
+  ) {
+    variantes.add(`55${completo.slice(2, 4)}${completo.slice(5)}`);
+  }
+
+  return [...variantes];
+}
+
 function telefoneDoJid(jid) {
-  const digits = String(jid || "").split("@")[0].replace(/\D/g, "");
-  return digits || null;
+  // Cortar tambem no ":". O WhatsApp pode mandar o aparelho junto, como em
+  // "5583986875310:12@s.whatsapp.net", e sem isso o "12" virava parte do
+  // telefone, gerando um numero que nao existe.
+  const digits = String(jid || "")
+    .split("@")[0]
+    .split(":")[0]
+    .replace(/\D/g, "");
+
+  if (!digits) return null;
+
+  return completarNonoDigitoBrasil(digits);
 }
 
 function extrairTextoMensagem(msg) {
@@ -1398,30 +1456,37 @@ async function bloquearCampanhaAteAmanha(db, phone, jid) {
 }
 
 async function campanhaBloqueadaParaContato(db, phone) {
+  const variantes = variantesDoTelefone(phone);
+  if (!variantes.length) return null;
+
   const rows = await consultarSql(
     db,
     `
       SELECT campaign_blocked_until
       FROM contact_state
-      WHERE phone = ?
+      WHERE phone IN (${variantes.map(() => "?").join(", ")})
         AND campaign_blocked_until IS NOT NULL
         AND campaign_blocked_until > CURRENT_TIMESTAMP
+      ORDER BY campaign_blocked_until DESC
     `,
-    phone,
+    ...variantes,
   );
 
   return rows?.[0]?.campaign_blocked_until || null;
 }
 
 async function contatoEmOptOut(db, phone) {
+  const variantes = variantesDoTelefone(phone);
+  if (!variantes.length) return false;
+
   const rows = await consultarSql(
     db,
     `
       SELECT phone
       FROM auto_opt_outs
-      WHERE phone = ?
+      WHERE phone IN (${variantes.map(() => "?").join(", ")})
     `,
-    phone,
+    ...variantes,
   );
 
   return Boolean(rows?.length);
@@ -1448,17 +1513,20 @@ async function definirConfirmacaoOptOutPendente(db, phone, jid, pendente) {
 }
 
 async function confirmacaoOptOutPendente(db, phone) {
+  const variantes = variantesDoTelefone(phone);
+  if (!variantes.length) return false;
+
   const rows = await consultarSql(
     db,
     `
       SELECT opt_out_confirmation_pending
       FROM contact_state
-      WHERE phone = ?
+      WHERE phone IN (${variantes.map(() => "?").join(", ")})
     `,
-    phone,
+    ...variantes,
   );
 
-  return Boolean(rows?.[0]?.opt_out_confirmation_pending);
+  return Boolean(rows?.some((r) => r.opt_out_confirmation_pending));
 }
 
 async function registrarOptOut(db, phone, jid, source) {
