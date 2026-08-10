@@ -2315,6 +2315,56 @@ function contarEnviosUltimos7Dias(dw, userId) {
   });
 }
 
+// Intervalo minimo entre campanhas para a MESMA PESSOA.
+//
+// Conta por TELEFONE, e nao por user_id, porque a mesma pessoa pode ter dois
+// cadastros com o mesmo numero: em 07/08/2026 alguem recebeu o welcome as
+// 10h22 e o "sem receita" as 16h14 do mesmo dia, um por cadastro. Pelas
+// regras antigas isso era permitido (o limite semanal e por user_id), mas na
+// ponta e a mesma pessoa recebendo duas abordagens em seis horas.
+const HORAS_ENTRE_CAMPANHAS = (() => {
+  const bruto = Number(process.env.HORAS_MINIMAS_ENTRE_CAMPANHAS);
+  if (!Number.isFinite(bruto) || bruto < 0) return 24;
+  return bruto;
+})();
+
+// Normalizado dos dois lados: na fila o telefone esta com mascara
+// ("(81) 99734-4820") e aqui ele chega so com digitos ("5581997344820").
+const MESMO_TELEFONE = `
+        regexp_replace(regexp_replace(q.phone, '^55', ''), '[^0-9]', '', 'g')
+        = regexp_replace(regexp_replace(?, '^55', ''), '[^0-9]', '', 'g')`;
+
+function campanhaRecenteParaTelefone(dw, telefone) {
+  return new Promise((resolve, reject) => {
+    if (HORAS_ENTRE_CAMPANHAS <= 0) {
+      resolve(null);
+      return;
+    }
+
+    // O log do DW fica alguns minutos atras do que acabou de sair, porque so
+    // e atualizado no reconcile. Quem cobre a rodada atual e o
+    // telefonesAtendidosNaSessao, logo abaixo desta checagem.
+    const query = `
+      SELECT CAST(MAX(l.sent_at) AS VARCHAR) AS ultimo
+      FROM gold.whatsapp_message_log l
+      JOIN gold.whatsapp_message_queue q
+        ON q.id = l.message_id
+      WHERE l.status = 'sent'
+        AND l.sent_at >= NOW() - (INTERVAL '1 hour' * ${HORAS_ENTRE_CAMPANHAS})
+        AND ${MESMO_TELEFONE}
+    `;
+
+    dw.all(query, telefone, (err, rows) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+
+      resolve(rows?.[0]?.ultimo || null);
+    });
+  });
+}
+
 // ========================
 // NORMALIZAÇÃO DE TELEFONE
 // ========================
@@ -2678,6 +2728,29 @@ async function processarFila(sock, dw, feedbackDb) {
           "weekly_limit_exceeded",
         );
         continue;
+      }
+
+      // Intervalo minimo entre campanhas para a mesma pessoa.
+      //
+      // De proposito NAO marcamos como falha: a mensagem continua na fila e
+      // sai sozinha quando o intervalo vencer. Marcar falha excluiria a
+      // pessoa daquela campanha para sempre, porque as views de regra tratam
+      // falha como "ja foi tentado" (a unica excecao la e o limite semanal).
+      //
+      // low_user_feedback fica de fora, como no limite semanal: essas voce
+      // revisa uma a uma antes de aprovar.
+      if (msg.campaign_id !== "low_user_feedback") {
+        const campanhaRecente = await campanhaRecenteParaTelefone(
+          dw,
+          numeroNormalizado,
+        );
+
+        if (campanhaRecente) {
+          console.log(
+            `${numeroNormalizado} recebeu campanha em ${campanhaRecente}; intervalo minimo de ${HORAS_ENTRE_CAMPANHAS}h nao venceu. Continua na fila.`,
+          );
+          continue;
+        }
       }
 
       // Ultima linha de defesa contra mandar duas mensagens para o MESMO
