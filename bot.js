@@ -35,6 +35,15 @@ const CADENCE_CONFIG = {
   },
 };
 
+// Teto diario de campanha. O limite por HORA ja existia (hourlyLimitMessages);
+// faltava o do DIA, que o plano pedia junto com o envio automatico. Sem ele,
+// uma rodada com muitos candidatos manda tudo de uma vez, e volume concentrado
+// e exatamente o padrao que faz o WhatsApp bloquear o numero.
+//
+// Conta TELEFONES distintos atendidos hoje, nao mensagens, e essa lista
+// sobrevive a reinicio (fica no ritmo.json junto com a data).
+const TETO_DIARIO_CAMPANHA = Number(process.env.TETO_DIARIO_CAMPANHA || 40);
+
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -307,16 +316,35 @@ function contemLogSensivelBaileys(texto) {
   return LOGS_BAILEYS_SENSIVEIS.some((item) => texto.includes(item));
 }
 
+// A cortina existe para o dump de sessao do Baileys nao cair no log em texto
+// claro. So que, do jeito anterior, ela era ligada ANTES da decisao: a propria
+// linha que a acionou sumia, e junto com ela 1,5 segundo de TUDO - inclusive
+// erro nosso, inclusive o motivo de uma queda. O bot.log ficava cego
+// justamente nos momentos de problema de sessao.
+//
+// Agora: a decisao usa o estado ANTERIOR, fica um marcador no lugar do trecho
+// omitido (para o buraco ser visivel), e a janela caiu de 1500ms para 300ms,
+// o suficiente para o dump em varios pedacos e curto o bastante para nao
+// engolir o resto.
 function filtrarWriteStream(originalWrite) {
   return function writeFiltrado(chunk, encoding, callback) {
     const texto = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
     const agora = Date.now();
+    const cortinaJaEstavaAtiva = agora < ocultarStreamBaileysAte;
 
     if (contemLogSensivelBaileys(texto)) {
-      ocultarStreamBaileysAte = agora + 1500;
+      ocultarStreamBaileysAte = agora + 300;
+
+      if (!cortinaJaEstavaAtiva) {
+        return originalWrite(
+          "[baileys] trecho de sessao omitido do log\n",
+          typeof encoding === "function" ? undefined : encoding,
+          typeof encoding === "function" ? encoding : callback,
+        );
+      }
     }
 
-    if (agora < ocultarStreamBaileysAte) {
+    if (cortinaJaEstavaAtiva) {
       if (typeof encoding === "function") {
         encoding();
       } else if (typeof callback === "function") {
@@ -397,6 +425,7 @@ const qrcode = require("qrcode-terminal");
 const { randomUUID } = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const filaDeAvisos = require("./avisos");
 
 const AUTH_DIR = "auth";
 const RECONNECT_DELAY_MS = 2000;
@@ -430,41 +459,37 @@ function encurtar(texto, limite = LIMITE_TEXTO_AVISO) {
 function avisarCelular(titulo, texto, opcoes = {}) {
   if (!NTFY_TOPIC) return;
 
-  const corpo = {
-    topic: NTFY_TOPIC,
-    title: titulo,
-    message: texto,
-  };
-
-  if (opcoes.prioridade) corpo.priority = opcoes.prioridade;
-  if (opcoes.tags) corpo.tags = [].concat(opcoes.tags);
-
-  const controlador = new AbortController();
-  const timeout = setTimeout(() => controlador.abort(), 10000);
-
-  fetch(`${NTFY_SERVER}/`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(corpo),
-    signal: controlador.signal,
-  })
-    .then((resp) => {
-      if (!resp.ok) {
-        console.log(`[aviso] ntfy respondeu ${resp.status}`);
-      }
-    })
+  // A fila em disco grava o aviso ANTES de tentar publicar. Antes daqui era um
+  // POST solto: se a rede piscasse naquele segundo, o aviso deixava de existir,
+  // sem rastro. Os 14 lugares que chamam esta funcao nao mudaram nada.
+  filaDeAvisos
+    .avisar(titulo, texto, { ...opcoes, origem: "bot" })
     .catch((erro) => {
-      console.log(`[aviso] falha ao avisar o celular: ${erro?.message || erro}`);
-    })
-    .finally(() => clearTimeout(timeout));
+      console.log(`[aviso] falha inesperada na fila: ${erro?.message || erro}`);
+    });
 }
 const SERVER_ACK_STATUS = WAMessageStatus?.SERVER_ACK ?? 2;
+// Status 0 e recusa do servidor. Antes ninguem olhava para ele: caia no mesmo
+// balde do "nao vi ACK a tempo" e a mensagem acabava anotada como enviada.
+const ERROR_ACK_STATUS = WAMessageStatus?.ERROR ?? 0;
 const SEND_ACK_TIMEOUT_MS = 5000;
+
+// Motivo gravado junto do 'sent' quando o WhatsApp nao confirmou dentro do
+// prazo. Continua 'sent' de proposito: reenviar duplicaria a mensagem, e
+// duplicidade e pior. O que muda e que deixa de passar por sucesso silencioso.
+const MOTIVO_SEM_CONFIRMACAO = "sem_confirmacao_do_whatsapp";
 
 let reconnectAttempts = 0;
 let restartingConnection = false;
 let workerStarted = false;
 let processandoRespostas = false;
+// Quando a sincronizacao interna falha, a campanha para (risco de reenviar para
+// quem ja recebeu), mas a escuta continua. Ver o catch do reconcile no worker.
+// O motivo e a hora vao para o batimento, para o supervisor poder avisar que a
+// escuta esta de pe mas de asa quebrada.
+let campanhaBloqueadaPorReconcile = false;
+let motivoDoModoDegradado = null;
+let degradadoDesdeQuando = null;
 let envioExclusivo = Promise.resolve();
 let activeSock = null;
 let activeDw = null;
@@ -570,6 +595,73 @@ const ARQUIVO_ESTADO =
   process.env.ARQUIVO_ESTADO ||
   path.join(PASTA_SUGESTOES, "..", "estado-fila.json");
 
+// ========================
+// BATIMENTO (sinal de vida)
+// ========================
+//
+// "O processo existe" NAO e a mesma coisa que "a escuta esta viva". Um bot com
+// o processo de pe e a conexao do WhatsApp caida parece saudavel para quem so
+// olha a lista de processos, e era exatamente esse o cenario que passava batido
+// pelo vigia. Aqui a escuta assina um papel a cada 30 segundos dizendo como
+// realmente esta; quem vigia le a HORA desse papel.
+const ARQUIVO_BATIMENTO =
+  process.env.ARQUIVO_BATIMENTO ||
+  path.join(PASTA_SUGESTOES, "..", "batimento.json");
+
+const INTERVALO_BATIMENTO_MS = 30 * 1000;
+
+let estadoDaConexao = "iniciando";
+let ultimaMensagemRecebidaEm = null;
+let temporizadorBatimento = null;
+
+function escreverBatimento() {
+  const dados = {
+    quando: new Date().toISOString(),
+    conexao: estadoDaConexao,
+    ultimaMensagemEm: ultimaMensagemRecebidaEm,
+    pid: process.pid,
+    enviosPausados: enviosPausados(),
+    // "Estou de pe, recebendo, mas nao estou enviando campanha." Sem isso, a
+    // escuta parar de se matar por falha de reconcile (item 1.7) seria pior do
+    // que o problema: campanha parada e ninguem sabendo. Quem le e o supervisor.
+    modo: campanhaBloqueadaPorReconcile ? "degradado" : "normal",
+    motivo: campanhaBloqueadaPorReconcile ? motivoDoModoDegradado : null,
+    desde: campanhaBloqueadaPorReconcile ? degradadoDesdeQuando : null,
+  };
+
+  try {
+    const temporario = `${ARQUIVO_BATIMENTO}.tmp`;
+    fs.writeFileSync(temporario, JSON.stringify(dados), "utf8");
+    fs.renameSync(temporario, ARQUIVO_BATIMENTO);
+  } catch (erro) {
+    // Falhar aqui nao pode derrubar nada: no pior caso o vigia acha que o bot
+    // morreu e religa, o que e recuperavel. O contrario (morrer por causa do
+    // batimento) nao seria.
+    console.log(`[batimento] nao consegui escrever: ${erro?.message || erro}`);
+  }
+}
+
+function iniciarBatimento() {
+  if (temporizadorBatimento) return;
+
+  escreverBatimento();
+  temporizadorBatimento = setInterval(escreverBatimento, INTERVALO_BATIMENTO_MS);
+  // Nao segurar o processo vivo so por causa do batimento.
+  if (temporizadorBatimento.unref) temporizadorBatimento.unref();
+}
+
+function pararBatimento() {
+  if (!temporizadorBatimento) return;
+
+  clearInterval(temporizadorBatimento);
+  temporizadorBatimento = null;
+
+  // Ao sair de proposito, o ultimo batimento diz que foi de proposito. Assim o
+  // vigia nao trata uma parada combinada como se fosse queda.
+  estadoDaConexao = "encerrado";
+  escreverBatimento();
+}
+
 async function publicarEstadoDaFila(dw, incluirCandidatos = true) {
   try {
     const fila = await consultarSql(
@@ -663,6 +755,82 @@ function registrarSugestao(sugestao) {
   }
 }
 
+// ========================
+// PENDENCIAS: TODA MENSAGEM ESPERA UMA DECISAO
+// ========================
+//
+// Ate 18/08/2026 so virava sugestao a mensagem que casasse com uma das duas
+// regras. Medido sobre as 18 mensagens reais gravadas: 18 de 18 NAO geravam
+// nada. Na pratica, a Luana so sabia de uma mensagem se olhasse o celular, e so
+// respondia se lembrasse de colar o texto no chat.
+//
+// Agora toda mensagem de cliente vira uma PENDENCIA em disco. Ela nao contem
+// resposta pronta: contem o que e preciso para escrever uma. Quem escreve o
+// rascunho sou eu, no chat com ela - e por isso nao ha custo de API nenhum.
+//
+// O arquivo fica em PASTA_SUGESTOES junto das sugestoes de regra, porque a rota
+// /sugestoes do supervisor ja le essa pasta e o banco fica travado pelo bot
+// enquanto ele roda (bot.js:538-547): arquivo e o unico jeito de eu conseguir
+// ler isso com o sistema no ar.
+function caminhoDaPendencia(id) {
+  return path.join(PASTA_SUGESTOES, `pendencia-${id}.json`);
+}
+
+function registrarPendencia(dados) {
+  try {
+    garantirPasta(PASTA_SUGESTOES);
+    gravarJsonAtomico(caminhoDaPendencia(dados.id), dados);
+    return true;
+  } catch (erro) {
+    console.log(`[pendencia] falha ao gravar: ${erro?.message || erro}`);
+    return false;
+  }
+}
+
+function lerPendencias() {
+  try {
+    garantirPasta(PASTA_SUGESTOES);
+    return fs
+      .readdirSync(PASTA_SUGESTOES)
+      .filter((n) => n.startsWith("pendencia-") && n.endsWith(".json"))
+      .map((n) => {
+        try {
+          return JSON.parse(fs.readFileSync(path.join(PASTA_SUGESTOES, n), "utf8"));
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+// Fecha as pendencias de um contato. Chamado quando a resposta sai por aqui e
+// tambem quando ela responde pelo celular, por fora do sistema: cobrar resposta
+// que ja foi dada seria pior do que nao cobrar.
+function fecharPendenciasDoContato(telefone, motivo) {
+  if (!telefone) return 0;
+
+  let fechadas = 0;
+
+  for (const p of lerPendencias()) {
+    if (p.telefone !== telefone || p.status !== "aberta") continue;
+
+    p.status = "respondida";
+    p.fechadaEm = new Date().toISOString();
+    p.fechadaPor = motivo;
+
+    if (registrarPendencia(p)) fechadas++;
+  }
+
+  if (fechadas > 0) {
+    console.log(`[pendencia] ${fechadas} pendencia(s) de ${telefone} fechada(s) (${motivo})`);
+  }
+
+  return fechadas;
+}
+
 let lendoRespostasAprovadas = false;
 
 // ========================
@@ -689,9 +857,95 @@ function cadenciaDaSessao() {
   return perfilCadenciaSessao;
 }
 
+// ========================
+// RITMO QUE SOBREVIVE AO REINICIO
+// ========================
+//
+// O contador de ritmo e a lista de telefones atendidos viviam SO na memoria.
+// Depois de um reinicio (e o motor reinicia o bot duas vezes por dia), os dois
+// zeravam: o bot podia mandar mais um lote inteiro na mesma hora em que ja
+// tinha mandado, dobrando o ritmo que foi desenhado justamente para nao chamar
+// atencao do WhatsApp - e podia atender de novo um telefone da mesma rodada,
+// porque o log do banco fica alguns minutos atras.
+const ARQUIVO_RITMO =
+  process.env.ARQUIVO_RITMO || path.join(PASTA_SUGESTOES, "..", "ritmo.json");
+
+// A lista de telefones do dia so era filtrada por data no carregarRitmo(), ou
+// seja, na SUBIDA do bot. Como o bot fica ligado 24h, ela nunca virava o dia:
+// os telefones de ontem continuavam contando hoje. Sozinho isso ja errava (uma
+// pessoa atendida ontem era pulada hoje), e com o teto diario ficaria pior:
+// depois de alguns dias sem reinicio o teto travaria a campanha para sempre.
+let diaDoRitmo = new Date().toISOString().slice(0, 10);
+
+function garantirDiaAtualDoRitmo() {
+  const hoje = new Date().toISOString().slice(0, 10);
+  if (hoje === diaDoRitmo) return;
+
+  console.log(
+    `[ritmo] virou o dia (${diaDoRitmo} para ${hoje}): zerando a lista de telefones do dia.`,
+  );
+
+  diaDoRitmo = hoje;
+  telefonesAtendidosNaSessao.clear();
+  salvarRitmo();
+}
+
+function salvarRitmo() {
+  try {
+    const dados = {
+      dia: new Date().toISOString().slice(0, 10),
+      envios: enviosUltimaHoraSessao,
+      telefonesDoDia: Array.from(telefonesAtendidosNaSessao),
+    };
+
+    const temporario = `${ARQUIVO_RITMO}.tmp`;
+    fs.writeFileSync(temporario, JSON.stringify(dados), "utf8");
+    fs.renameSync(temporario, ARQUIVO_RITMO);
+  } catch (erro) {
+    console.log(`[ritmo] nao consegui salvar: ${erro?.message || erro}`);
+  }
+}
+
+function carregarRitmo() {
+  let dados;
+
+  try {
+    if (!fs.existsSync(ARQUIVO_RITMO)) return;
+    dados = JSON.parse(fs.readFileSync(ARQUIVO_RITMO, "utf8"));
+  } catch (erro) {
+    console.log(`[ritmo] arquivo ilegivel, comecando limpo: ${erro?.message || erro}`);
+    return;
+  }
+
+  const hoje = new Date().toISOString().slice(0, 10);
+  const umaHoraAtras = Date.now() - 60 * 60 * 1000;
+
+  // Envios: so os da ultima hora importam para o ritmo.
+  const recentes = (dados.envios || []).filter(
+    (quando) => Number(quando) > umaHoraAtras,
+  );
+  enviosUltimaHoraSessao.push(...recentes);
+
+  // Telefones: a lista e do DIA. De outro dia, nao vale (o limite por pessoa de
+  // periodo mais longo e conferido no banco, nao aqui).
+  if (dados.dia === hoje) {
+    for (const telefone of dados.telefonesDoDia || []) {
+      telefonesAtendidosNaSessao.add(telefone);
+    }
+  }
+
+  diaDoRitmo = hoje;
+
+  console.log(
+    `[ritmo] retomando: ${recentes.length} envio(s) na ultima hora, ` +
+      `${telefonesAtendidosNaSessao.size} telefone(s) ja atendidos hoje.`,
+  );
+}
+
 function registrarEnvioNaCadencia() {
   enviosUltimaHoraSessao.push(Date.now());
   enviosDesdePausaLonga++;
+  salvarRitmo();
 }
 
 // Pausa que vale para qualquer envio: normal na maioria das vezes, longa a
@@ -828,7 +1082,41 @@ async function lerCaixaDeRespostas(sock, feedbackDb) {
       const id = String(
         pedido?.id || `aprovada-${arquivo.replace(/\.json$/i, "")}`,
       );
-      const jid = pedido?.jid || `${telefone}@s.whatsapp.net`;
+
+      // Quem tem numero no formato antigo (sem o nono digito) escreve de um
+      // endereco diferente do telefone: o contato 5551900000000 aparece como
+      // 555100000000@s.whatsapp.net. Colar "@s.whatsapp.net" no telefone
+      // monta um endereco que NAO existe, e o Baileys aceita sem reclamar:
+      // a mensagem some em silencio e voce ainda recebe aviso de sucesso.
+      // Aconteceu em 11/08/2026, tres respostas sumiram assim.
+      let jid = pedido?.jid;
+
+      if (!jid) {
+        try {
+          jid = await verificarNumeroWhatsApp(sock, telefone);
+        } catch (erro) {
+          // Falha de consulta e passageira (conexao instavel). O arquivo fica
+          // onde esta e tentamos de novo no proximo ciclo: atrasar a resposta
+          // e melhor do que manda-la para um endereco chutado.
+          console.log(
+            `[troca] nao consegui descobrir o endereco de ${telefone} agora: ${erro?.message || erro}`,
+          );
+          continue;
+        }
+
+        if (!jid) {
+          console.log(`[troca] ${telefone} nao tem WhatsApp; resposta nao enviada.`);
+          try {
+            fs.renameSync(caminho, `${caminho}.sem-whatsapp`);
+          } catch {}
+          avisarCelular(
+            "Resposta nao enviada",
+            `${telefone} nao tem WhatsApp ativo. Nada foi enviado.`,
+            { prioridade: 4, tags: "warning" },
+          );
+          continue;
+        }
+      }
 
       try {
         await enfileirarRespostaAutomatica(
@@ -964,6 +1252,37 @@ function ehErroDeConexao(mensagem) {
   );
 }
 
+// Erro nosso (banco travado, disco, arquivo em uso) nao e culpa de quem ia
+// receber. Marcar 'failed' nesse caso tirava a pessoa da campanha PARA SEMPRE,
+// porque as views de regra tratam qualquer 'failed' que nao seja
+// weekly_limit_exceeded como tentativa final. Um soluco do DuckDB queimava a
+// campanha de alguem que nunca chegou a ver mensagem nenhuma.
+function ehErroDoSistema(mensagem) {
+  const texto = String(mensagem || "").toLowerCase();
+
+  return (
+    texto.includes("duckdb") ||
+    texto.includes("database") ||
+    texto.includes("io error") ||
+    texto.includes("could not set lock") ||
+    texto.includes("lock on file") ||
+    texto.includes("out of memory") ||
+    texto.includes("enospc") ||
+    texto.includes("eacces") ||
+    texto.includes("eperm") ||
+    texto.includes("ebusy") ||
+    texto.includes("emfile") ||
+    // Erro de SQL e bug nosso, nunca culpa de quem ia receber. Sem estes, uma
+    // consulta escrita errada marcaria 'failed' em TODA a fila e tiraria essas
+    // pessoas da campanha para sempre, por causa de um erro de digitacao.
+    texto.includes("binder error") ||
+    texto.includes("catalog error") ||
+    texto.includes("parser error") ||
+    texto.includes("conversion error") ||
+    texto.includes("invalid input error")
+  );
+}
+
 async function obterDwAtual() {
   while (!activeDw) {
     await delay(250);
@@ -999,8 +1318,19 @@ function normalizeText(text) {
     .trim();
 }
 
+// Antes isto casava por PEDACO de palavra, e o estrago era real: a palavra
+// "conta" casava dentro de "contato", "tira" dentro de "tirando". Foi assim que
+// "quero excluir meu cadastro" (pedido para apagar a conta no app) disparava
+// sozinho a pergunta de descadastro do WhatsApp.
+// Agora casa por palavra inteira, e continua funcionando para expressoes de
+// mais de uma palavra ("nao consegui"), porque a comparacao e feita com o
+// texto cercado de espacos.
 function hasAny(text, words) {
-  return words.some((word) => text.includes(normalizeText(word)));
+  const alvo = ` ${normalizeText(text)} `;
+  return words.some((word) => {
+    const termo = normalizeText(word);
+    return termo ? alvo.includes(` ${termo} `) : false;
+  });
 }
 
 function scoreByGroups(text, groups) {
@@ -1008,8 +1338,22 @@ function scoreByGroups(text, groups) {
 }
 
 function regraOptOutReconhecida(text) {
+  const limpo = normalizeText(text);
+
+  // Mensagem curta e inequivoca: "PARE", "chega", "me descadastra". Elas nao
+  // casavam em nenhum par de grupos, entao a pessoa pedia para sair, nao
+  // recebia resposta nenhuma, e no dia seguinte voltava a receber campanha.
+  // So vale para mensagem CURTA: "pare de mandar audio pra minha cliente" nao
+  // pode virar descadastro.
+  if (optOutRule.soloPatterns?.length) {
+    const palavras = limpo.split(" ").filter(Boolean);
+    if (palavras.length <= 3 && hasAny(limpo, optOutRule.soloPatterns)) {
+      return true;
+    }
+  }
+
   return optOutRule.intentPatterns.some((pattern) =>
-    pattern.allGroups.every((words) => hasAny(text, words)),
+    pattern.allGroups.every((words) => hasAny(limpo, words)),
   );
 }
 
@@ -1063,16 +1407,31 @@ async function findMatchingRule(text) {
   };
 }
 
-function isOptOutConfirmation(text) {
-  return optOutRule.confirmationWords
-    .map(normalizeText)
-    .includes(normalizeText(text));
+// A comparacao era de igualdade exata da frase inteira: quem respondia
+// "sim, quero parar" em vez de "sim" nao era descadastrado, nao recebia
+// resposta nenhuma, e continuava recebendo campanha depois de ter pedido para
+// sair. Agora vale o COMECO da frase.
+//
+// A negativa e conferida primeiro de proposito: "nao quero" comeca com "nao",
+// e ler isso como confirmacao descadastraria quem disse o contrario.
+function comecaCom(texto, palavras) {
+  const limpo = normalizeText(texto);
+  if (!limpo) return false;
+
+  return palavras.some((palavra) => {
+    const termo = normalizeText(palavra);
+    if (!termo) return false;
+    return limpo === termo || limpo.startsWith(`${termo} `);
+  });
 }
 
 function isOptOutCancellation(text) {
-  return optOutRule.cancellationWords
-    .map(normalizeText)
-    .includes(normalizeText(text));
+  return comecaCom(text, optOutRule.cancellationWords);
+}
+
+function isOptOutConfirmation(text) {
+  if (isOptOutCancellation(text)) return false;
+  return comecaCom(text, optOutRule.confirmationWords);
 }
 
 // ========================
@@ -1389,7 +1748,7 @@ function variantesDoTelefone(phone) {
 
 function telefoneDoJid(jid) {
   // Cortar tambem no ":". O WhatsApp pode mandar o aparelho junto, como em
-  // "5583986875310:12@s.whatsapp.net", e sem isso o "12" virava parte do
+  // "5583900000000:12@s.whatsapp.net", e sem isso o "12" virava parte do
   // telefone, gerando um numero que nao existe.
   const digits = String(jid || "")
     .split("@")[0]
@@ -1401,11 +1760,34 @@ function telefoneDoJid(jid) {
   return completarNonoDigitoBrasil(digits);
 }
 
+// Uma mensagem pode vir embrulhada em varias camadas (efemera dentro de
+// visualizacao unica, por exemplo). Desembrulhar UM nivel so, como antes,
+// perdia legenda de documento e de foto de visualizacao unica: a cliente
+// escreveu texto de verdade, viu a mensagem sair, e para nos nada aconteceu.
+function desembrulharMensagem(message) {
+  let atual = message;
+
+  for (let i = 0; i < 5 && atual; i++) {
+    const dentro =
+      atual.ephemeralMessage?.message ||
+      atual.viewOnceMessage?.message ||
+      atual.viewOnceMessageV2?.message ||
+      atual.viewOnceMessageV2Extension?.message ||
+      atual.documentWithCaptionMessage?.message ||
+      atual.editedMessage?.message;
+
+    if (!dentro) break;
+    atual = dentro;
+  }
+
+  return atual || {};
+}
+
 function extrairTextoMensagem(msg) {
   const message = msg?.message;
   if (!message) return "";
 
-  const conteudo = message.ephemeralMessage?.message || message;
+  const conteudo = desembrulharMensagem(message);
   return (
     conteudo.conversation ||
     conteudo.extendedTextMessage?.text ||
@@ -1414,6 +1796,91 @@ function extrairTextoMensagem(msg) {
     conteudo.documentMessage?.caption ||
     ""
   ).trim();
+}
+
+// Quando nao ha texto nenhum, a mensagem NAO pode ser descartada: o WhatsApp ja
+// confirmou o recebimento dela antes de nos entregar, entao nunca reenvia. Se
+// jogarmos fora, a mensagem deixou de existir para sempre.
+// Aqui descobrimos QUE TIPO de mensagem e, para registrar e avisar com uma
+// etiqueta honesta em vez de fingir que nao chegou nada.
+const TIPOS_DE_MIDIA = [
+  ["audioMessage", (c) => (c.audioMessage?.ptt ? "[audio]" : "[audio/musica]")],
+  ["imageMessage", () => "[foto sem legenda]"],
+  ["videoMessage", () => "[video sem legenda]"],
+  ["documentMessage", (c) => `[arquivo: ${c.documentMessage?.fileName || "sem nome"}]`],
+  ["stickerMessage", () => "[figurinha]"],
+  ["locationMessage", () => "[localizacao]"],
+  ["liveLocationMessage", () => "[localizacao ao vivo]"],
+  ["contactMessage", () => "[contato]"],
+  ["contactsArrayMessage", () => "[contatos]"],
+  ["pollCreationMessage", () => "[enquete]"],
+  ["pollCreationMessageV3", () => "[enquete]"],
+  ["reactionMessage", (c) => `[reagiu com ${c.reactionMessage?.text || "emoji"}]`],
+  ["ptvMessage", () => "[video redondo]"],
+];
+
+// Ruido tecnico de verdade: nao e mensagem de gente, nao vale avisar. Ainda
+// assim vai para o log nomeado, para que nenhum descarte volte a ser mudo.
+const TIPOS_TECNICOS = [
+  "senderKeyDistributionMessage",
+  "protocolMessage",
+  "messageContextInfo",
+  "keepInChatMessage",
+];
+
+function descreverMensagemSemTexto(msg) {
+  const conteudo = desembrulharMensagem(msg?.message);
+
+  for (const [chave, etiqueta] of TIPOS_DE_MIDIA) {
+    if (conteudo[chave]) return { etiqueta: etiqueta(conteudo), tecnico: false };
+  }
+
+  const chaves = Object.keys(conteudo || {});
+  const soTecnico = chaves.length > 0 && chaves.every((c) => TIPOS_TECNICOS.includes(c));
+
+  if (soTecnico) return { etiqueta: `[${chaves[0]}]`, tecnico: true };
+
+  // Sem conteudo alcancavel: quase sempre mensagem que nao decifrou. E o caso
+  // mais importante de avisar, porque a pessoa acha que falou com a gente.
+  if (!chaves.length) return { etiqueta: "[nao consegui ler esta mensagem]", tecnico: false };
+
+  return { etiqueta: `[${chaves[0]}]`, tecnico: false };
+}
+
+// Memoria curta dos ids ja tratados nesta subida. O banco cobre o caso entre
+// reinicios; este Set evita ir ao disco no caminho quente da mensagem.
+const idsDeMensagemJaVistos = new Set();
+const LIMITE_IDS_EM_MEMORIA = 500;
+
+function marcarComoVista(messageKey) {
+  if (!messageKey) return;
+
+  idsDeMensagemJaVistos.add(messageKey);
+
+  if (idsDeMensagemJaVistos.size > LIMITE_IDS_EM_MEMORIA) {
+    // Set em JS preserva ordem de insercao: o primeiro e o mais antigo.
+    const maisAntigo = idsDeMensagemJaVistos.values().next().value;
+    idsDeMensagemJaVistos.delete(maisAntigo);
+  }
+}
+
+async function mensagemJaVista(db, messageKey) {
+  if (!messageKey) return false;
+  if (idsDeMensagemJaVistos.has(messageKey)) return true;
+
+  try {
+    const linhas = await consultarSql(
+      db,
+      "SELECT 1 FROM incoming_messages WHERE message_key = ? LIMIT 1",
+      messageKey,
+    );
+    return linhas.length > 0;
+  } catch (erro) {
+    // Falha de leitura nao pode virar descarte: no pior caso a Luana recebe um
+    // aviso repetido, o que e MUITO melhor do que perder uma mensagem.
+    console.log(`[recebida] nao consegui conferir se ja vi ${messageKey}: ${erro?.message || erro}`);
+    return false;
+  }
 }
 
 async function registrarMensagemRecebida(db, msg, phone, text, normalized, ruleId) {
@@ -1453,6 +1920,54 @@ async function bloquearCampanhaAteAmanha(db, phone, jid) {
   );
 
   return ate;
+}
+
+// Quem esta esperando resposta sua nao pode receber campanha por cima. Isso e
+// diferente do bloqueio por conversa recente (campaign_blocked_until, que vale
+// ate o dia seguinte): aqui o bloqueio dura ENQUANTO a pendencia estiver aberta,
+// mesmo que demore dias.
+//
+// A pendencia mora em arquivo, nao no banco, porque com o bot ligado o banco
+// fica travado e o supervisor nao conseguiria escrever nele.
+function contatoComPendenciaAberta(phone) {
+  const variantes = new Set(variantesDoTelefone(phone));
+  if (!variantes.size) return false;
+
+  let arquivos;
+
+  try {
+    if (!fs.existsSync(PASTA_SUGESTOES)) return false;
+    arquivos = fs.readdirSync(PASTA_SUGESTOES);
+  } catch (erro) {
+    // Nao conseguir ler a pasta nao pode virar "entao pode mandar". Na duvida,
+    // segura: campanha adiada custa um dia, campanha por cima de quem esta
+    // esperando resposta custa a confianca da pessoa.
+    console.log(
+      `[pendencia] nao consegui ler ${PASTA_SUGESTOES} (${erro?.message || erro}); adiando a campanha por seguranca.`,
+    );
+    return true;
+  }
+
+  for (const nome of arquivos) {
+    if (!nome.startsWith("pendencia-") || !nome.endsWith(".json")) continue;
+
+    try {
+      const dados = JSON.parse(
+        fs.readFileSync(path.join(PASTA_SUGESTOES, nome), "utf8"),
+      );
+
+      if (dados?.status !== "aberta") continue;
+
+      for (const variante of variantesDoTelefone(dados.telefone)) {
+        if (variantes.has(variante)) return true;
+      }
+    } catch {
+      // Arquivo pela metade (o supervisor pode estar escrevendo agora):
+      // ignora este e segue, os outros ainda valem.
+    }
+  }
+
+  return false;
 }
 
 async function campanhaBloqueadaParaContato(db, phone) {
@@ -1577,6 +2092,54 @@ async function buscarRespostasPendentes(db) {
       WHERE status = 'pending'
       ORDER BY created_at ASC, id ASC
     `,
+  );
+}
+
+// Entre mandar a mensagem e anotar que mandou existe uma janela. Se o processo
+// morresse ali (queda de energia, logoff, kill), a resposta continuava
+// 'pending' e saia DE NOVO na proxima subida: a cliente recebia duas vezes.
+// Marcar 'sending' antes de mandar fecha essa porta - no boot, o que ficou
+// nesse estado nao e reenviado, vira conferencia.
+async function marcarRespostaEnviando(db, id) {
+  await executarSql(
+    db,
+    "UPDATE auto_reply_queue SET status = 'sending' WHERE id = ?",
+    id,
+  );
+}
+
+// Na subida: nada que ficou no meio do caminho e reenviado sozinho. A Luana
+// decide, com o texto na frente, se aquilo saiu ou nao.
+async function conferirRespostasInterrompidas(db) {
+  let presas = [];
+
+  try {
+    presas = await consultarSql(
+      db,
+      "SELECT id, phone, message_text FROM auto_reply_queue WHERE status = 'sending'",
+    );
+  } catch (erro) {
+    console.log(`[boot] nao consegui conferir respostas interrompidas: ${erro?.message || erro}`);
+    return;
+  }
+
+  if (!presas.length) return;
+
+  await executarSql(
+    db,
+    "UPDATE auto_reply_queue SET status = 'needs_check' WHERE status = 'sending'",
+  );
+
+  const lista = presas
+    .map((r) => `- ${r.phone}: ${encurtar(r.message_text, 60)}`)
+    .join("\n");
+
+  console.log(`[boot] ${presas.length} resposta(s) ficaram no meio do envio; nao vou reenviar.`);
+
+  avisarCelular(
+    `${presas.length} resposta(s) ficaram no meio do caminho`,
+    `O bot caiu bem na hora de enviar. NAO reenviei nada, para ninguem receber duas vezes.\n\n${lista}\n\nMe chama no chat que a gente confere se saiu.`,
+    { prioridade: 4, tags: "warning" },
   );
 }
 
@@ -1818,6 +2381,14 @@ function criarMonitorAckMensagem(sock, key, timeoutMs = SEND_ACK_TIMEOUT_MS) {
         const status = item.update?.status;
         console.log(`ACK da mensagem ${key.id}: status ${status}`);
 
+        // Recusa explicita do servidor. Nao e demora, e "nao aceitei": tem
+        // que virar falha, nunca envio.
+        if (status === ERROR_ACK_STATUS) {
+          cleanup();
+          reject(new Error("send_recusado_pelo_servidor"));
+          return;
+        }
+
         if (status >= SERVER_ACK_STATUS) {
           cleanup();
           resolve(status);
@@ -1850,16 +2421,26 @@ async function observarAckMensagem(mensagemEnviada, monitorAck) {
   if (statusInicial >= SERVER_ACK_STATUS) {
     console.log(`ACK da mensagem ${key.id}: status ${statusInicial}`);
     monitorAck?.cancel();
-    return statusInicial;
+    return { confirmado: true, status: statusInicial, motivo: null };
   }
 
   try {
-    return await monitorAck.promise;
+    const status = await monitorAck.promise;
+    return { confirmado: true, status, motivo: null };
   } catch (erro) {
+    // Recusa do servidor sobe como erro de verdade: a mensagem NAO saiu, e
+    // chamar isso de "enviada" era justamente a mentira da Etapa 3.
+    if (String(erro?.message || "").includes("recusado_pelo_servidor")) {
+      throw erro;
+    }
+
+    // Aqui e o caso honesto do "nao sei": o WhatsApp aceitou no socket mas
+    // ninguem confirmou a tempo. Nao reenvio (duplicaria), mas tambem nao
+    // conto como sucesso.
     console.log(
-      `Aviso: ACK nao observado para ${key.id} em ${formatDuration(SEND_ACK_TIMEOUT_MS)} (${erro.message}). Mantendo como enviado porque o WhatsApp aceitou o envio no socket.`,
+      `Aviso: ACK nao observado para ${key.id} em ${formatDuration(SEND_ACK_TIMEOUT_MS)} (${erro.message}). NAO vou reenviar, mas isto nao conta como confirmado.`,
     );
-    return statusInicial;
+    return { confirmado: false, status: statusInicial, motivo: erro.message };
   }
 }
 
@@ -1877,6 +2458,8 @@ async function enviarMensagemComConfirmacao(sock, jid, conteudo) {
     return {
       key: { id: `simulado-${randomUUID()}`, remoteJid: jid, fromMe: true },
       status: SERVER_ACK_STATUS,
+      confirmado: true,
+      motivoNaoConfirmado: null,
     };
   }
 
@@ -1892,8 +2475,14 @@ async function enviarMensagemComConfirmacao(sock, jid, conteudo) {
     const mensagemEnviada = await sock.sendMessage(jid, conteudo, {
       messageId,
     });
-    await observarAckMensagem(mensagemEnviada, monitorAck);
-    return mensagemEnviada;
+    const ack = await observarAckMensagem(mensagemEnviada, monitorAck);
+
+    return {
+      key: mensagemEnviada?.key,
+      status: ack.status,
+      confirmado: ack.confirmado,
+      motivoNaoConfirmado: ack.motivo,
+    };
   } catch (erro) {
     monitorAck.cancel();
     throw erro;
@@ -1991,6 +2580,7 @@ async function processarRespostasPendentes(sock, feedbackDb) {
           );
 
           let abortadaPorPausa = false;
+          let resultadoEnvioResposta = null;
 
           await executarComEnvioExclusivo(async () => {
             const atual = sockAtivo(sock);
@@ -2014,9 +2604,15 @@ async function processarRespostasPendentes(sock, feedbackDb) {
               return;
             }
 
-            await enviarMensagemComConfirmacao(atual, resposta.jid, {
-              text: resposta.message_text,
-            });
+            // Ultimo passo antes de sair de verdade: a partir daqui, se o
+            // processo morrer, ninguem reenvia sozinho.
+            await marcarRespostaEnviando(feedbackDb, resposta.id);
+
+            resultadoEnvioResposta = await enviarMensagemComConfirmacao(
+              atual,
+              resposta.jid,
+              { text: resposta.message_text },
+            );
           });
 
           if (abortadaPorPausa) {
@@ -2030,6 +2626,7 @@ async function processarRespostasPendentes(sock, feedbackDb) {
 
           await marcarRespostaEnviada(feedbackDb, resposta.id);
           console.log(`Resposta automatica enviada: ${resposta.id}`);
+          fecharPendenciasDoContato(resposta.phone, "respondida por aqui");
 
           // O titulo precisa dizer a verdade: chamar de "resposta automatica"
           // algo que voce aprovou faria parecer que o bot agiu sozinho.
@@ -2048,6 +2645,21 @@ async function processarRespostasPendentes(sock, feedbackDb) {
               : `Mensagem enviada para ${resposta.phone}.`,
             { tags: foiAprovadaPorVoce ? "white_check_mark" : "robot" },
           );
+
+          // Se o WhatsApp nao confirmou o recebimento, isso precisa aparecer.
+          // Dizer so "enviei" para algo que ninguem confirmou e a mesma mentira
+          // que a Etapa 3 esta consertando do lado da campanha.
+          if (resultadoEnvioResposta?.confirmado === false) {
+            console.log(
+              `Resposta ${resposta.id} saiu SEM confirmacao do WhatsApp (${resultadoEnvioResposta?.motivoNaoConfirmado || "motivo nao informado"}).`,
+            );
+
+            avisarCelular(
+              "A resposta saiu, mas o WhatsApp nao confirmou",
+              `Para ${resposta.phone}. Nao reenviei, para nao chegar duas vezes, mas nao da para garantir que chegou. Vale conferir no aparelho.`,
+              { prioridade: 4, tags: "warning" },
+            );
+          }
 
           // Intervalo antes da proxima. Sem isso, aprovar 20 respostas de uma
           // vez dispararia as 20 quase juntas, que e exatamente o padrao de
@@ -2112,8 +2724,19 @@ async function temMaisRespostas(feedbackDb) {
 // pessoa voltaria a receber campanha. Registramos tudo normalmente; quem
 // segura o envio da resposta e o processarRespostasPendentes, que deixa a
 // resposta como 'pending' para sair na proxima subida do bot.
-async function lidarComMensagemRecebida(sock, feedbackDb, msg) {
-  if (msg.key.fromMe) return;
+async function lidarComMensagemRecebida(sock, feedbackDb, msg, tipoUpsert) {
+  // Mensagem que SAIU deste WhatsApp: ou fomos nos, ou foi ela respondendo pelo
+  // celular. Nos dois casos aquele contato ja foi atendido, e continuar
+  // cobrando resposta seria implicancia.
+  if (msg.key.fromMe) {
+    try {
+      if (ehConversaIndividual(msg.key.remoteJid)) {
+        const numero = normalizarNumero(String(msg.key.remoteJid).split("@")[0]);
+        if (numero) fecharPendenciasDoContato(numero, "respondida por fora");
+      }
+    } catch {}
+    return;
+  }
 
   const jidOriginal = msg.key.remoteJid;
 
@@ -2124,8 +2747,46 @@ async function lidarComMensagemRecebida(sock, feedbackDb, msg) {
     return;
   }
 
-  const text = extrairTextoMensagem(msg);
-  if (!text) return;
+  // O WhatsApp reenvia historico quando o aparelho sincroniza, e isso chega
+  // pelo MESMO caminho de uma mensagem nova. Sem separar os dois, uma
+  // sincronizacao virava enxurrada de avisos repetidos no celular dela.
+  // 'notify' e mensagem nova de verdade; 'append' e sincronizacao.
+  //
+  // NAO filtramos por horario da mensagem, de proposito: o que chega depois de
+  // uma queda tambem e antigo, e sao justamente as mensagens que ela mais
+  // precisa ver. Quem separa novo de repetido aqui e o id, nao o relogio.
+  if (tipoUpsert && tipoUpsert !== "notify") {
+    console.log(`[recebida] ignorada (sincronizacao de historico, tipo=${tipoUpsert})`);
+    return;
+  }
+
+  if (await mensagemJaVista(feedbackDb, msg.key.id)) {
+    console.log(`[recebida] ignorada (ja vista antes): ${msg.key.id}`);
+    return;
+  }
+
+  marcarComoVista(msg.key.id);
+
+  // Serve de prova de vida real: uma conexao que diz "aberta" mas nao entrega
+  // mensagem nenhuma por muito tempo e um sintoma que o vigia pode olhar.
+  ultimaMensagemRecebidaEm = new Date().toISOString();
+
+  // Mensagem sem texto NAO pode mais ser descartada. Ela ganha uma etiqueta
+  // honesta e segue o fluxo inteiro: registro, bloqueio de campanha e aviso.
+  let text = extrairTextoMensagem(msg);
+  let semTexto = false;
+
+  if (!text) {
+    const { etiqueta, tecnico } = descreverMensagemSemTexto(msg);
+
+    if (tecnico) {
+      console.log(`[recebida] ignorada (ruido tecnico ${etiqueta}) de ${jidOriginal}`);
+      return;
+    }
+
+    text = etiqueta;
+    semTexto = true;
+  }
 
   const { telefone: phone, jidParaResposta } = await telefoneDeQuemMandou(sock, msg);
   const jid = jidParaResposta || jidOriginal;
@@ -2176,6 +2837,23 @@ async function lidarComMensagemRecebida(sock, feedbackDb, msg) {
   const normalized = normalizeText(text);
   await bloquearCampanhaAteAmanha(feedbackDb, phone, jid);
 
+  // Registro no banco ANTES de qualquer regra: e o que faz a mensagem existir
+  // entre reinicios, e e a memoria que impede o mesmo aviso de sair duas vezes
+  // se o WhatsApp reentregar. As regras abaixo regravam a linha com o rule_id.
+  try {
+    await registrarMensagemRecebida(feedbackDb, msg, phone, text, normalized, null);
+  } catch (erro) {
+    console.log(`[recebida] falha ao registrar no banco: ${erro?.message || erro}`);
+  }
+
+  // Audio, foto e figurinha nao passam pelas regras de atendimento: a etiqueta
+  // ("[audio]") nao e o que a pessoa disse, e casar regra em cima dela seria
+  // responder a uma mensagem que ninguem leu.
+  if (semTexto) {
+    console.log(`[recebida] ${quemMandou} mandou ${text}; precisa de voce`);
+    return;
+  }
+
   if (await confirmacaoOptOutPendente(feedbackDb, phone)) {
     if (isOptOutConfirmation(normalized)) {
       await registrarOptOut(feedbackDb, phone, jid, "auto_reply_confirmation");
@@ -2194,6 +2872,18 @@ async function lidarComMensagemRecebida(sock, feedbackDb, msg) {
         optOutRule.confirmationText,
         "opt_out_confirmed",
       );
+
+      // Este e o unico caso em que o bot decide sozinho, e a decisao e
+      // dificil de desfazer: a pessoa para de receber tudo. Entao ela e
+      // avisada com o texto exato que saiu e com o caminho da volta.
+      avisarCelular(
+        `Descadastrei ${quemMandou}`,
+        `Ela respondeu "${encurtar(text, 60)}" e saiu da lista.\n\n` +
+          `O que ela vai receber:\n${optOutRule.confirmationText}\n\n` +
+          "Se foi engano, me fala no chat que eu desfaco.",
+        { prioridade: 4, tags: "no_entry" },
+      );
+
       await processarRespostasPendentes(sock, feedbackDb);
       return;
     }
@@ -2230,7 +2920,23 @@ async function lidarComMensagemRecebida(sock, feedbackDb, msg) {
     match.rule?.id || null,
   );
 
+  // Sem regra que case: e a esmagadora maioria das mensagens de verdade. Antes
+  // isto era um `return` seco e a mensagem morria aqui.
   if (!match.rule || !match.result?.text) {
+    registrarPendencia({
+      id: `${Date.now()}-${randomUUID().slice(0, 8)}`,
+      status: "aberta",
+      tipo: semTexto ? "midia" : "mensagem",
+      nome: msg.pushName || null,
+      telefone: phone,
+      jid,
+      recebido: text,
+      quando: new Date().toISOString(),
+      contexto: null,
+      rascunho: null,
+    });
+
+    console.log(`[pendencia] nova, de ${quemMandou}`);
     return;
   }
 
@@ -2329,10 +3035,15 @@ const HORAS_ENTRE_CAMPANHAS = (() => {
 })();
 
 // Normalizado dos dois lados: na fila o telefone esta com mascara
-// ("(81) 99734-4820") e aqui ele chega so com digitos ("5581997344820").
+// ("(81) 90000-0000") e aqui ele chega so com digitos ("5581900000000").
+//
+// Usa a mesma chave do resto do sistema (gold.whatsapp_phone_key, definida no
+// setup.sql do motor). A normalizacao anterior nao tratava o nono digito, entao
+// quem recebeu campanha num numero gravado sem o 9 nao casava com o mesmo
+// numero gravado com o 9, e o intervalo minimo de 24h nao pegava: dava para a
+// mesma pessoa receber duas campanhas no mesmo dia.
 const MESMO_TELEFONE = `
-        regexp_replace(regexp_replace(q.phone, '^55', ''), '[^0-9]', '', 'g')
-        = regexp_replace(regexp_replace(?, '^55', ''), '[^0-9]', '', 'g')`;
+        gold.whatsapp_phone_key(q.phone) = gold.whatsapp_phone_key(?)`;
 
 function campanhaRecenteParaTelefone(dw, telefone) {
   return new Promise((resolve, reject) => {
@@ -2383,7 +3094,16 @@ function normalizarNumero(phone) {
   if (digits.length < 10) return null;
 
   // força padrão Brasil
-  const numeroFinal = "55" + digits;
+  let numeroFinal = "55" + digits;
+
+  // Conta antiga, registrada antes do 9o digito, chega com 12 (55 + DDD + 8).
+  // Quem entrega assim e o proprio WhatsApp. Antes isso virava null: a mensagem
+  // era marcada "invalid_number", que as views tratam como tentativa final, e a
+  // pessoa saia da campanha PARA SEMPRE por causa de um numero que estava certo.
+  // A funcao so completa celular; fixo continua sendo recusado, como deve ser.
+  if (numeroFinal.length === 12) {
+    numeroFinal = completarNonoDigitoBrasil(numeroFinal);
+  }
 
   // garante exatamente 13 dígitos
   if (numeroFinal.length !== 13) return null;
@@ -2403,6 +3123,10 @@ async function startBot() {
       "*** MODO SIMULACAO LIGADO: nenhuma mensagem sera enviada de verdade. ***",
     );
   }
+
+  // Retoma o ritmo e a lista de telefones do dia ANTES de qualquer envio: sem
+  // isso, todo reinicio comecava do zero e podia dobrar o ritmo da hora.
+  carregarRitmo();
 
   iniciarVigiaDeParada();
 
@@ -2464,8 +3188,19 @@ async function conectarWhatsApp(dw, feedbackDb) {
   const sock = makeWASocket({
     auth: state,
     version,
-    logger: P({ level: "silent" }),
+    // 'silent' jogava fora TODO erro interno da biblioteca. Existia uma faixa
+    // inteira de perda de mensagem que acontecia antes do nosso codigo ser
+    // chamado e era 100% invisivel: o bot.log parecia um dia normal.
+    // 'warn' deixa passar erro e aviso, sem o ruido de debug.
+    logger: P({ level: "warn" }),
     browser: ["Chrome (Linux)", "", ""],
+    // O padrao do Baileys e TRUE: o bot se anuncia como aparelho ATIVO assim
+    // que conecta, e nunca mais volta a "ausente". O WhatsApp entao trata a
+    // conta como aberta em outro aparelho e PARA de empurrar notificacao para
+    // o celular da Luana - foi assim que a notificacao nativa, que sempre
+    // funcionou, foi trocada em silencio pelo aviso do ntfy.
+    // Com false o bot continua recebendo tudo, e o celular volta a apitar.
+    markOnlineOnConnect: false,
     // O padrao do Baileys e 5. Quando o aparelho do destinatario nao
     // consegue decifrar, ele pede reenvio e o Baileys manda de novo, ate
     // esse limite - e a pessoa recebe a MESMA mensagem varias vezes.
@@ -2478,13 +3213,13 @@ async function conectarWhatsApp(dw, feedbackDb) {
 
   sock.ev.on("creds.update", saveCreds);
 
-  sock.ev.on("messages.upsert", async ({ messages }) => {
+  sock.ev.on("messages.upsert", async ({ messages, type }) => {
     for (const msg of messages || []) {
       // Contamos as mensagens em processamento para que o encerramento
       // espere elas terminarem antes de fechar os bancos.
       mensagensRecebidasEmProcessamento++;
       obterFeedbackDbAtual()
-        .then((db) => lidarComMensagemRecebida(sock, db, msg))
+        .then((db) => lidarComMensagemRecebida(sock, db, msg, type))
         .catch((erro) => {
           console.log("Erro ao processar mensagem recebida:", erro?.message || erro);
         })
@@ -2511,8 +3246,18 @@ async function conectarWhatsApp(dw, feedbackDb) {
       reconnectAttempts = 0;
       console.log("WhatsApp conectado!");
 
+      estadoDaConexao = "aberta";
+      iniciarBatimento();
+
       if (!workerStarted) {
         workerStarted = true;
+
+        // Antes de qualquer envio novo: conferir se alguma resposta ficou
+        // presa no meio do caminho da vez passada. Nada e reenviado sozinho.
+        conferirRespostasInterrompidas(feedbackDb).catch((erro) =>
+          console.log(`[boot] conferencia de interrompidas falhou: ${erro?.message || erro}`),
+        );
+
         iniciarWorker(sock, dw, feedbackDb);
       }
     }
@@ -2524,6 +3269,12 @@ async function conectarWhatsApp(dw, feedbackDb) {
       }
 
       console.log("Conexão fechada:", lastDisconnect?.error?.message);
+
+      // O batimento passa a dizer "fechada" na hora, sem esperar o proximo
+      // ciclo de 30s: quem vigia precisa saber disso o quanto antes.
+      estadoDaConexao = "fechada";
+      escreverBatimento();
+
       const erro = lastDisconnect?.error;
       const mensagemErro = erro?.message || "sem mensagem";
       const statusCode = erro?.output?.statusCode;
@@ -2616,7 +3367,110 @@ function reiniciarConexao(sock) {
 // WORKER
 // ========================
 
+// Retrato da rodada de campanha, para o aviso agregado do fim. Antes, o fim da
+// rodada nao dizia nada: dava para a rodada inteira terminar torta e o unico
+// sinal ser uma linha perdida no log.
+function novaRodadaCampanha() {
+  return {
+    enviadas: 0,
+    semConfirmacao: 0,
+    falhas: [],
+    adiadasPorPendencia: 0,
+    tetoAtingido: null,
+  };
+}
+
+let rodadaCampanha = novaRodadaCampanha();
+
+function avisarResumoDaRodada(r) {
+  // Rodada que nao mexeu em nada nao vira aviso. Encher o celular dela de
+  // "0 enviadas" a cada ciclo faria o aviso perder o valor justamente quando
+  // ele importa.
+  if (
+    !r.enviadas &&
+    !r.semConfirmacao &&
+    !r.falhas.length &&
+    !r.adiadasPorPendencia &&
+    !r.tetoAtingido
+  ) {
+    return;
+  }
+
+  const linhas = [];
+
+  if (r.enviadas) {
+    linhas.push(`${r.enviadas} enviada(s), confirmada(s) pelo WhatsApp`);
+  }
+
+  if (r.semConfirmacao) {
+    linhas.push(
+      `${r.semConfirmacao} sairam SEM confirmacao do WhatsApp. Nao reenvio (duplicaria), mas nao posso garantir que chegaram.`,
+    );
+  }
+
+  if (r.falhas.length) {
+    const porMotivo = new Map();
+
+    for (const f of r.falhas) {
+      porMotivo.set(f.motivo, (porMotivo.get(f.motivo) || 0) + 1);
+    }
+
+    linhas.push("");
+    linhas.push(`${r.falhas.length} nao sairam:`);
+
+    for (const [motivo, quantas] of porMotivo) {
+      linhas.push(`  ${quantas}x ${motivo}`);
+    }
+  }
+
+  if (r.adiadasPorPendencia) {
+    linhas.push(
+      `${r.adiadasPorPendencia} adiada(s): a pessoa esta esperando resposta sua. Saem depois que a pendencia for resolvida.`,
+    );
+  }
+
+  if (r.tetoAtingido) {
+    linhas.push(
+      `Parei no teto do dia (${r.tetoAtingido} telefones). O resto da fila sai amanha.`,
+    );
+  }
+
+  const houveProblema = r.semConfirmacao > 0 || r.falhas.length > 0;
+
+  avisarCelular(
+    houveProblema
+      ? "Rodada de campanha terminou com pendencia"
+      : "Rodada de campanha terminou",
+    linhas.join("\n"),
+    houveProblema
+      ? { prioridade: 4, tags: "warning" }
+      : { tags: "envelope" },
+  );
+}
+
+// A rodada tem varias saidas (janela fechou, pausa, erro). O resumo sai no
+// finally para nao depender de lembrar de chamar em cada uma delas.
 async function processarFila(sock, dw, feedbackDb) {
+  rodadaCampanha = novaRodadaCampanha();
+
+  try {
+    return await processarFilaInterno(sock, dw, feedbackDb);
+  } finally {
+    avisarResumoDaRodada(rodadaCampanha);
+  }
+}
+
+async function processarFilaInterno(sock, dw, feedbackDb) {
+  // A sincronizacao interna falhou em algum ciclo anterior. Enquanto ela nao
+  // voltar, nao da para saber com seguranca quem ja recebeu, e mandar campanha
+  // as cegas e como a duplicidade de agosto comecou.
+  if (campanhaBloqueadaPorReconcile) {
+    console.log(
+      "[reconcile] campanha bloqueada (sincronizacao interna falhou). Respostas seguem normais.",
+    );
+    return false;
+  }
+
   // Perfil e contador compartilhados com as respostas, para que o ritmo
   // total do numero respeite os limites, e nao cada fluxo isoladamente.
   const perfilCadencia = cadenciaDaSessao();
@@ -2661,6 +3515,19 @@ async function processarFila(sock, dw, feedbackDb) {
       console.log("Envios pausados no meio da rodada. O resto da fila espera.");
       return true;
     }
+
+    // Antes de qualquer conta que dependa do dia: o bot fica ligado por dias
+    // seguidos e a meia-noite passa com ele de pe.
+    garantirDiaAtualDoRitmo();
+
+    if (telefonesAtendidosNaSessao.size >= TETO_DIARIO_CAMPANHA) {
+      console.log(
+        `Teto diario atingido: ${telefonesAtendidosNaSessao.size} de ${TETO_DIARIO_CAMPANHA} telefones hoje. O resto da fila espera amanha.`,
+      );
+      rodadaCampanha.tetoAtingido = TETO_DIARIO_CAMPANHA;
+      return true;
+    }
+
     index++;
     console.log(`[${index}/${mensagens.length}] Preparando envio`);
     try {
@@ -2687,6 +3554,15 @@ async function processarFila(sock, dw, feedbackDb) {
 
       if (!numeroNormalizado) {
         console.log("Numero invalido:", msg.phone);
+
+        // Isto queima a campanha da pessoa para sempre, entao tem que aparecer
+        // no resumo em vez de morrer no log. Depois da correcao do 9o digito,
+        // o que sobra aqui e numero realmente inutilizavel (fixo ou lixo).
+        rodadaCampanha.falhas.push({
+          id: msg.id,
+          motivo: `numero invalido no cadastro (${msg.phone})`,
+        });
+
         await registrarResultado(
           feedbackDb,
           msg.id,
@@ -2699,6 +3575,17 @@ async function processarFila(sock, dw, feedbackDb) {
       if (await contatoEmOptOut(feedbackDb, numeroNormalizado)) {
         console.log("Contato em opt-out, pulando user_id:", msg.user_id);
         await registrarResultado(feedbackDb, msg.id, "failed", "auto_opt_out");
+        continue;
+      }
+
+      // Nada e registrado aqui: a mensagem continua pendente e sai depois que
+      // voce resolver a pendencia. Registrar falha tiraria a pessoa da campanha
+      // para sempre, e o "erro" dela foi ter escrito para voce.
+      if (contatoComPendenciaAberta(numeroNormalizado)) {
+        console.log(
+          `Contato ${numeroNormalizado} tem pendencia aberta esperando voce; campanha adiada.`,
+        );
+        rodadaCampanha.adiadasPorPendencia++;
         continue;
       }
 
@@ -2800,6 +3687,7 @@ async function processarFila(sock, dw, feedbackDb) {
       // logo antes de mandar. A digitacao simulada leva ate 20s, e voce
       // pode abrir o WhatsApp exatamente nesse intervalo.
       let abortadoPorPausa = false;
+      let resultadoEnvio = null;
 
       await executarComEnvioExclusivo(async () => {
         const atual = sockAtivo(sock);
@@ -2816,7 +3704,7 @@ async function processarFila(sock, dw, feedbackDb) {
           return;
         }
 
-        await enviarMensagemComConfirmacao(atual, jid, {
+        resultadoEnvio = await enviarMensagemComConfirmacao(atual, jid, {
           text: msg.message_text,
         });
       });
@@ -2828,7 +3716,27 @@ async function processarFila(sock, dw, feedbackDb) {
         return true;
       }
 
-      await registrarResultado(feedbackDb, msg.id, "sent");
+      // Continua 'sent' mesmo sem confirmacao, de proposito: reenviar seria
+      // duplicar. O que muda e que o motivo fica gravado e aparece no resumo,
+      // em vez de virar sucesso silencioso.
+      const semConfirmacao = resultadoEnvio?.confirmado === false;
+
+      await registrarResultado(
+        feedbackDb,
+        msg.id,
+        "sent",
+        semConfirmacao ? MOTIVO_SEM_CONFIRMACAO : null,
+      );
+
+      if (semConfirmacao) {
+        rodadaCampanha.semConfirmacao++;
+        console.log(
+          `Mensagem ${msg.id} saiu SEM confirmacao do WhatsApp (${resultadoEnvio?.motivoNaoConfirmado || "motivo nao informado"}).`,
+        );
+      } else {
+        rodadaCampanha.enviadas++;
+      }
+
       telefonesAtendidosNaSessao.add(numeroNormalizado);
       enviosComSucesso++;
       registrarEnvioNaCadencia();
@@ -2879,6 +3787,26 @@ async function processarFila(sock, dw, feedbackDb) {
         await esperarSeAindaDentroDaJanela(backoff, "Aguardando a conexao voltar");
         return true;
       }
+
+      // Problema nosso nao pode queimar a campanha de quem nem chegou a ser
+      // incomodado. Nada e registrado: a mensagem continua pendente e volta na
+      // proxima rodada, com a pessoa ainda elegivel.
+      if (ehErroDoSistema(erro.message)) {
+        console.log(
+          "Erro do sistema, nao do destinatario. A mensagem continua pendente e ninguem perde a campanha.",
+        );
+
+        rodadaCampanha.falhas.push({
+          id: msg.id,
+          motivo: `problema nosso, a mensagem continua na fila (${erro.message})`,
+        });
+
+        // Seguir para a proxima so repetiria o mesmo erro. Encerramos a rodada
+        // e tentamos de novo na proxima.
+        return true;
+      }
+
+      rodadaCampanha.falhas.push({ id: msg.id, motivo: erro.message });
 
       await registrarResultado(feedbackDb, msg.id, "failed", erro.message);
 
@@ -2931,6 +3859,10 @@ async function encerrarBot() {
   encerramentoIniciado = true;
 
   console.log("[parada] Iniciando encerramento seguro do bot...");
+
+  // Assina o batimento como "encerrado" antes de tudo: uma parada combinada
+  // nao pode parecer queda para quem esta vigiando.
+  pararBatimento();
 
   // Se o reconcile inicial ainda esta rodando, espera antes de fechar os
   // bancos por baixo dele.
@@ -2996,6 +3928,119 @@ async function encerrarBot() {
   process.exit(0);
 }
 
+// Busca no banco quem e essa cliente, para o rascunho nao ser escrito no vacuo.
+// Roda no worker, e nao na chegada da mensagem: a recepcao tem que ser rapida, e
+// aqui pode demorar sem atrapalhar ninguem.
+async function enriquecerPendencias(dw, feedbackDb) {
+  const abertas = lerPendencias().filter((p) => p.status === "aberta" && !p.contexto);
+  if (!abertas.length) return;
+
+  for (const pendencia of abertas) {
+    const telefone = pendencia.telefone;
+    if (!telefone) continue;
+
+    const contexto = {
+      montadoEm: new Date().toISOString(),
+      cadastro: null,
+      receitas: null,
+      vendas: null,
+      produtos: null,
+      ultimaCampanha: null,
+      historicoRecebido: [],
+      historicoEnviado: [],
+    };
+
+    try {
+      // Ancorado no FIM do numero, e nao em qualquer posicao. Os 8 ultimos
+      // digitos sao o que sobrevive as variacoes de DDI e do nono digito.
+      const finalDoNumero = String(telefone).replace(/\D/g, "").slice(-8);
+
+      const perfil = await consultarSql(
+        dw,
+        `SELECT p.id, p.onboarding_completed, p.created_at
+         FROM silver.profiles p
+         WHERE right(regexp_replace(p.phone, '[^0-9]', '', 'g'), 8) = ?
+         LIMIT 1`,
+        finalDoNumero,
+      );
+
+      if (perfil.length) {
+        const id = perfil[0].id;
+        contexto.cadastro = {
+          completou: Boolean(perfil[0].onboarding_completed),
+          desde: perfil[0].created_at ? String(perfil[0].created_at).slice(0, 10) : null,
+        };
+
+        const conta = async (sql) => {
+          try {
+            const r = await consultarSql(dw, sql, id);
+            return Number(r?.[0]?.n ?? 0);
+          } catch {
+            return null;
+          }
+        };
+
+        contexto.receitas = await conta("SELECT count(*) AS n FROM silver.recipes WHERE user_id = ?");
+        contexto.produtos = await conta("SELECT count(*) AS n FROM silver.products WHERE user_id = ?");
+        contexto.vendas = await conta("SELECT count(*) AS n FROM silver.sales WHERE user_id = ?");
+      }
+    } catch (erro) {
+      console.log(`[pendencia] nao consegui ler o cadastro de ${telefone}: ${erro?.message || erro}`);
+    }
+
+    // O que NOS mandamos para ela, com o texto exato. Sem isso, uma resposta
+    // como "3" a uma campanha de seis opcoes e ilegivel.
+    try {
+      const enviadas = await consultarSql(
+        dw,
+        `SELECT campaign_id, sent_at,
+                substr(replace(message_text, chr(10), ' '), 1, 400) AS texto
+         FROM gold.whatsapp_message_log l
+         INNER JOIN gold.whatsapp_message_queue q ON q.id = l.message_id
+         WHERE right(regexp_replace(q.phone, '[^0-9]', '', 'g'), 8) = ?
+         ORDER BY sent_at DESC LIMIT 3`,
+        String(telefone).replace(/\D/g, "").slice(-8),
+      );
+
+      contexto.historicoEnviado = enviadas.map((e) => ({
+        campanha: e.campaign_id,
+        quando: e.sent_at ? String(e.sent_at).slice(0, 16) : null,
+        texto: e.texto,
+      }));
+
+      if (enviadas.length) {
+        contexto.ultimaCampanha = {
+          nome: enviadas[0].campaign_id,
+          quando: enviadas[0].sent_at ? String(enviadas[0].sent_at).slice(0, 16) : null,
+        };
+      }
+    } catch (erro) {
+      console.log(`[pendencia] nao consegui ler o historico de envio: ${erro?.message || erro}`);
+    }
+
+    // O que ela escreveu antes, para a resposta continuar a conversa.
+    try {
+      const recebidas = await consultarSql(
+        feedbackDb,
+        `SELECT message_text, received_at FROM incoming_messages
+         WHERE phone = ? ORDER BY received_at DESC LIMIT 5`,
+        telefone,
+      );
+
+      contexto.historicoRecebido = recebidas.map((r) => ({
+        texto: r.message_text,
+        quando: r.received_at ? String(r.received_at).slice(0, 16) : null,
+      }));
+    } catch (erro) {
+      console.log(`[pendencia] nao consegui ler o historico recebido: ${erro?.message || erro}`);
+    }
+
+    pendencia.contexto = contexto;
+    registrarPendencia(pendencia);
+    console.log(`[pendencia] contexto montado para ${telefone}`);
+  }
+}
+
 async function iniciarWorker(sock, dw, feedbackDb) {
   console.log("Worker continuo iniciado.");
   let dwAtual = dw;
@@ -3021,7 +4066,42 @@ async function iniciarWorker(sock, dw, feedbackDb) {
 
     try {
       const sockAtual = activeSock || sock;
+
+      // Se a campanha esta bloqueada, tenta destravar a cada volta: a falha
+      // costuma ser passageira (banco em uso por um comando, por exemplo), e
+      // ela nao deveria ter que pedir nada para as campanhas voltarem.
+      if (campanhaBloqueadaPorReconcile) {
+        try {
+          await reconciliarFeedbackNoDw(dwAtual, feedbackDbAtual);
+          campanhaBloqueadaPorReconcile = false;
+          motivoDoModoDegradado = null;
+          degradadoDesdeQuando = null;
+          escreverBatimento();
+
+          console.log("[reconcile] sincronizacao voltou; campanhas liberadas.");
+          avisarCelular(
+            "Campanhas liberadas de novo",
+            "A sincronizacao interna voltou a funcionar sozinha. As campanhas seguem normalmente.",
+            { tags: "white_check_mark" },
+          );
+        } catch (erro) {
+          console.log(
+            `[reconcile] ainda sem sincronizar (${erro?.message || erro}); campanha segue bloqueada.`,
+          );
+        }
+      }
+
       await processarRespostasPendentes(sockAtual, feedbackDbAtual);
+
+      // Pendencias novas ganham o contexto da cliente aqui, fora do caminho da
+      // mensagem. Falhar nisto nao pode parar o ciclo: a pendencia continua
+      // valendo sem contexto, so da mais trabalho na hora de escrever.
+      try {
+        await enriquecerPendencias(dwAtual, feedbackDbAtual);
+      } catch (erro) {
+        console.log(`[pendencia] enriquecimento falhou: ${erro?.message || erro}`);
+      }
+
       // Respostas que voce aprovou entram por arquivo, nao pelo banco.
       await processarRespostasAprovadas(sockAtual, feedbackDbAtual);
       // Retrato completo a cada volta do ciclo (inclui os candidatos).
@@ -3039,11 +4119,32 @@ async function iniciarWorker(sock, dw, feedbackDb) {
         try {
           await reconciliarFeedbackNoDw(dwAtual, feedbackDbAtual);
         } catch (erro) {
+          // Antes daqui saia um process.exit(1): uma falha de reconcile
+          // derrubava o bot inteiro, gastava uma das religadas do supervisor e
+          // deixava a Luana sem receber mensagem nenhuma. O motivo original era
+          // legitimo (nao reprocessar a fila e reenviar quem ja recebeu), mas a
+          // resposta era grande demais para o problema.
+          //
+          // Agora: a campanha para, porque e ela que corre risco de reenvio. A
+          // escuta continua de pe recebendo e respondendo, que e o que mais
+          // importa para ela.
+          campanhaBloqueadaPorReconcile = true;
+          motivoDoModoDegradado = encurtar(String(erro?.message || erro), 120);
+          degradadoDesdeQuando = new Date().toISOString();
+          escreverBatimento();
+
           console.log("Erro: reconcile falhou apos processamento:", erro.message);
           console.log(
-            "Bot sera encerrado para evitar reprocessar a fila e reenviar mensagens ja registradas no feedback.",
+            "[reconcile] Campanha BLOQUEADA para nao reenviar quem ja recebeu. A escuta continua de pe.",
           );
-          process.exit(1);
+
+          avisarCelular(
+            "Parei as campanhas por seguranca",
+            "A sincronizacao interna falhou, e insistir poderia mandar mensagem para quem ja recebeu.\n\n" +
+              "As campanhas estao paradas. Voce continua recebendo mensagem de cliente e eu continuo respondendo.\n\n" +
+              `Motivo tecnico: ${encurtar(String(erro?.message || erro), 120)}`,
+            { prioridade: 4, tags: "warning" },
+          );
         }
       }
     } catch (erro) {

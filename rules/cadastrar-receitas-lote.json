@@ -1,11 +1,46 @@
 {
   "id": "cadastrar_receitas_lote",
   "priority": 50,
+  "respostaAutomatica": false,
   "matchGroups": [
-    ["cadastrar", "cadastro", "incluir", "adicionar", "importar", "mandar", "enviar"],
+    ["cadastrar", "cadastro", "incluir", "adicionar", "importar", "mandar", "enviar", "subir", "passar"],
     ["receita", "receitas", "ficha tecnica", "fichas tecnicas"],
-    ["varias", "muitas", "lote", "uma vez", "varios", "arquivo", "arquivos", "pdf", "foto", "fotos", "planilha"]
+    [
+      "varias",
+      "varios",
+      "muitas",
+      "muitos",
+      "lote",
+      "em massa",
+      "todas",
+      "todos",
+      "tudo",
+      "uma vez",
+      "uma so vez",
+      "fotos",
+      "arquivos",
+      "planilhas",
+      "planilha"
+    ]
   ],
   "minimumScore": 3,
+  "blockWords": [
+    "travou",
+    "travando",
+    "erro",
+    "bug",
+    "nao consegui",
+    "nao consigo",
+    "nao funciona",
+    "nao funcionou",
+    "nao esta funcionando",
+    "problema",
+    "dificuldade",
+    "deu ruim",
+    "nao abre",
+    "nao salva",
+    "nao carrega",
+    "reclamacao"
+  ],
   "text": "Claro, vamos lá!\nPode me enviar as fotos, PDFs ou arquivos com as receitas que você quer cadastrar, por favor?\n\nA gente vai processar tudo por aqui e eu já te dou um retorno 🙌🏽\n\nSe quiser, pode mandar as receitas aos poucos também, sem problema 🙂"
 }

@@ -24,3 +24,25 @@ logs/
 OLD*
 Sobre o bot.txt
 OLD guia_bot_whatsapp_baileys_receitech.docx
+
+# --- Acrescentado em 19/08/2026, antes do primeiro commit desta leva ---
+#
+# O padrao ".env" e "*.env" NAO pegava os backups do .env: "*.env" casa com
+# arquivo TERMINADO em .env, e estes comecam com .env. Eles carregam o
+# SUPERVISOR_TOKEN, que liga e desliga o bot, e o topico de avisos. Estavam a um
+# "git add -A" de irem para o GitHub.
+.env.*
+
+# Pasta de troca e de estado do bot. Tem log, batimento, ritmo, as pendencias e
+# o mensagens-recebidas.jsonl, que guarda o texto das clientes.
+dados/
+
+# Estado de execucao: muda sozinho o tempo todo e nao e codigo.
+intencao-escuta.json
+
+# Versoes antigas de arquivo, guardadas na mao antes de uma mudanca.
+*.antes-*
+*.gerado-com-erro
+
+# Lixo de um comando do PowerShell que gravou o nome do tipo em vez do valor.
+System.Collections.Hashtable

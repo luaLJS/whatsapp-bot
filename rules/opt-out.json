@@ -4,25 +4,56 @@
   "confirmationPrompt": "Entendi. Você quer parar de receber mensagens da Receitech por aqui?\n\nResponda SIM para confirmar ou NÃO para continuar recebendo.",
   "confirmationText": "Pronto, você não receberá mais mensagens nossas por aqui.",
   "cancellationText": "Perfeito, você continuará recebendo nossas mensagens por aqui.",
-  "confirmationWords": ["sim", "s", "confirmo", "confirmar", "quero", "pode parar"],
-  "cancellationWords": ["nao", "n", "não", "continuar", "cancela", "cancelar"],
+  "confirmationWords": [
+    "sim",
+    "confirmo",
+    "confirmar",
+    "pode parar",
+    "quero parar",
+    "quero sair",
+    "isso mesmo",
+    "positivo"
+  ],
+  "cancellationWords": [
+    "nao",
+    "n",
+    "não",
+    "continuar",
+    "continua",
+    "pode continuar",
+    "quero continuar"
+  ],
+  "soloPatterns": [
+    "pare",
+    "parar",
+    "sair",
+    "stop",
+    "descadastrar",
+    "descadastra",
+    "me descadastra",
+    "me descadastre",
+    "cancelar inscricao",
+    "nao perturbe",
+    "nao quero mais mensagens",
+    "nao quero mais receber"
+  ],
   "intentPatterns": [
     {
       "allGroups": [
-        ["nao quero", "nao desejo", "parem", "para de", "pare de"],
-        ["receber", "mandar", "mensagem", "mensagens", "enviar"]
+        ["nao quero", "nao desejo", "parem", "para de", "pare de", "parar de"],
+        ["receber", "mandar", "mensagem", "mensagens", "enviar", "mandando"]
       ]
     },
     {
       "allGroups": [
-        ["remover", "remove", "tirar", "tira", "excluir", "descadastrar"],
-        ["lista", "contato", "cadastro", "mensagem", "mensagens"]
+        ["remover", "remove", "tirar", "tira", "excluir", "descadastrar", "descadastre"],
+        ["lista", "contato", "mensagem", "mensagens", "whatsapp", "campanha", "envio", "envios"]
       ]
     },
     {
       "allGroups": [
         ["cancelar", "sair", "parar"],
-        ["mensagem", "mensagens", "lista", "recebimento", "campanha"]
+        ["mensagem", "mensagens", "lista", "recebimento", "campanha", "envio", "envios"]
       ]
     }
   ]

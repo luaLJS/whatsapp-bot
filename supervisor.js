@@ -13,6 +13,7 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const filaDeAvisos = require("./avisos");
 const { spawn } = require("child_process");
 
 // Carregar o .env pelo caminho do arquivo, e nao pela pasta atual: iniciado
@@ -136,36 +137,20 @@ function tempoNoEstado() {
 async function notificar(titulo, mensagem, opcoes = {}) {
   if (!NTFY_TOPIC) return;
 
-  const corpo = {
-    topic: NTFY_TOPIC,
-    title: titulo,
-    message: mensagem,
-  };
-
-  if (opcoes.prioridade) corpo.priority = opcoes.prioridade;
-  if (opcoes.tags) corpo.tags = [].concat(opcoes.tags);
-  if (opcoes.acoes) corpo.actions = opcoes.acoes;
-
-  // Com timeout: sem isso, o ntfy fora do ar seguraria a resposta do
-  // /desligar ate o TCP desistir, e o atalho do iPhone pareceria travado.
-  const controlador = new AbortController();
-  const timeout = setTimeout(() => controlador.abort(), 10000);
-
+  // Grava na fila em disco antes de tentar publicar. Aqui moram os avisos mais
+  // importantes do sistema ("nao consegui religar o bot", "a escuta caiu"), que
+  // sao justamente os que se perdiam quando a rede tambem estava ruim.
   try {
-    const resp = await fetch(`${NTFY_SERVER}/`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(corpo),
-      signal: controlador.signal,
+    const r = await filaDeAvisos.avisar(titulo, mensagem, {
+      ...opcoes,
+      origem: "supervisor",
     });
 
-    if (!resp.ok) {
-      log(`aviso: ntfy respondeu ${resp.status}`);
+    if (!r.ok) {
+      log(`aviso nao saiu (${r.motivo}); esta na fila para tentar de novo`);
     }
   } catch (erro) {
-    log(`aviso: falha ao notificar: ${erro?.message || erro}`);
-  } finally {
-    clearTimeout(timeout);
+    log(`aviso: falha inesperada na fila: ${erro?.message || erro}`);
   }
 }
 
@@ -175,7 +160,7 @@ async function notificar(titulo, mensagem, opcoes = {}) {
 // o token do supervisor. Por isso o botao so e incluido se voce ligar
 // NTFY_BOTAO_LIGAR=true no .env. Por padrao a notificacao vem sem botao e
 // voce liga pelo atalho do iPhone, que guarda o token localmente.
-function acaoLigarBot() {
+function acaoNtfy(rotulo, rota) {
   if (String(process.env.NTFY_BOTAO_LIGAR || "false").toLowerCase() !== "true") {
     return undefined;
   }
@@ -185,13 +170,18 @@ function acaoLigarBot() {
   return [
     {
       action: "http",
-      label: "Ligar bot",
-      url: `${URL_PUBLICA}/ligar`,
+      label: rotulo,
+      url: `${URL_PUBLICA}${rota}`,
       method: "POST",
       headers: { "X-Token": TOKEN },
       clear: true,
     },
   ];
+}
+
+// Mantido com o nome antigo para nao mexer em quem chama (linha 551).
+function acaoLigarBot() {
+  return acaoNtfy("Ligar bot", "/ligar");
 }
 
 // ============================================================
@@ -221,7 +211,7 @@ function abrirLog() {
   return fs.openSync(LOG_FILE, "a");
 }
 
-async function ligarBot(origem) {
+async function ligarBot(origem, opcoes = {}) {
   if (botEstaVivo() || estado === "iniciando") {
     return { ok: false, mensagem: "O bot ja esta ligado." };
   }
@@ -233,10 +223,42 @@ async function ligarBot(origem) {
     };
   }
 
+  // A tranca do caso sem volta (item 1.3). Ela fica AQUI, e nao na rota, para
+  // valer para todos: rota /ligar, reconcilio da intencao, horario da manha,
+  // fim do motor e o vigia externo, que chama a rota /ligar e nunca manda
+  // "forcar". E isso que impede o vigia de desfazer a decisao de parar: nao e
+  // disciplina dele, e o supervisor recusando.
+  const intencaoAtual = lerIntencao();
+
+  if (intencaoAtual.bloqueada && !opcoes.forcar) {
+    const msg =
+      intencaoAtual.motivo === "sessao_invalida"
+        ? "A escuta esta bloqueada porque a sessao do WhatsApp caiu de vez (deslogada ou em conflito). Religar nao resolve: e preciso parear de novo pelo QR. Depois de resolver, use o comando liberar."
+        : `A escuta esta bloqueada (${intencaoAtual.motivo || "motivo nao registrado"}). Use o comando liberar para destravar de proposito.`;
+
+    log(
+      `ligar recusado: intencao bloqueada (${intencaoAtual.motivo}; pedido por ${origem})`,
+    );
+    return { ok: false, bloqueado: true, mensagem: msg };
+  }
+
+  if (opcoes.forcar && intencaoAtual.bloqueada) {
+    log(`bloqueio desfeito de proposito (era ${intencaoAtual.motivo}; ${origem})`);
+  }
+
   cancelarPerguntaReligar();
   cancelarReligada("ligar pedido");
   // Sobra de uma parada anterior faria o bot encerrar assim que subisse.
   limparStopFile("antes de ligar");
+
+  // A intencao vale desde a INTENCAO, nao desde o resultado: se o spawn falhar,
+  // "deveria estar ligada" continua sendo verdade e a checagem de minuto tenta
+  // de novo. Era exatamente isso que faltava para o sistema se levantar sozinho.
+  gravarIntencao({
+    ligada: true,
+    bloqueada: false,
+    origem: `ligar: ${origem}`,
+  });
 
   definirEstado("iniciando");
   log(`ligando o bot (pedido por: ${origem})`);
@@ -314,7 +336,13 @@ async function ligarBot(origem) {
     log(`bot encerrou (code=${code}, signal=${signal}, sozinho=${saiuSozinho})`);
 
     if (saiuSozinho) {
-      religarAposQueda(code);
+      // O sinal importa: uma morte por sinal (taskkill, Restart Manager) chega
+      // com code null e e "mataram de fora", nao queda da escuta.
+      // E agora e async, porque pode notificar e gravar o bloqueio: sem o catch
+      // uma falha aqui viraria unhandled rejection dentro do evento do processo.
+      religarAposQueda(code, signal).catch((erro) =>
+        log(`erro ao tratar a queda do bot: ${erro?.message || erro}`),
+      );
     } else {
       agendarPerguntaReligar();
     }
@@ -348,10 +376,25 @@ function aguardarSaidaDoBot(timeoutMs) {
   });
 }
 
-async function desligarBot(origem) {
+async function desligarBot(origem, opcoes = {}) {
   // Antes de qualquer coisa: se havia uma religada agendada, cancela.
   // Voce pediu para desligar, entao ele nao pode voltar sozinho depois.
   cancelarReligada(`desligar pedido por ${origem}`);
+
+  // Quem desliga de proposito muda a intencao. Duas paradas NAO sao decisao
+  // dela e por isso usam manterIntencao:
+  //   1. o motor, que derruba a escuta so para abrir o banco e a devolve no fim;
+  //   2. o encerramento do proprio supervisor, porque se isso e o Windows
+  //      reiniciando, a escuta DEVE voltar quando a maquina voltar.
+  // Sem essa separacao, uma rodada do motor apagaria justamente a informacao
+  // que levanta o sistema depois de um reinicio.
+  if (!opcoes.manterIntencao) {
+    gravarIntencao({
+      ligada: false,
+      bloqueada: false,
+      origem: `desligar: ${origem}`,
+    });
+  }
 
   if (!botEstaVivo()) {
     log(`pedido de desligar (${origem}): o bot ja estava desligado`);
@@ -456,17 +499,101 @@ async function desligarBot(origem) {
 // RELIGAR SOZINHO DEPOIS DE UMA QUEDA
 // ============================================================
 //
-// "Sempre ligado" so e verdade se o bot voltar sozinho quando cai (internet,
-// WhatsApp desconectando, erro). Mas religar sem limite seria pior: se o
-// motivo se repetir (sessao expirada, conflito), o bot entraria num ciclo de
-// subir e cair. Por isso contamos as quedas numa janela de tempo e paramos
-// de tentar quando passa do limite.
-const MAX_RELIGADAS = Number(process.env.MAX_RELIGADAS_SEGUIDAS || 5);
+// "Sempre ligado" so e verdade se o bot voltar sozinho quando cai. O limite de
+// 5 religadas fazia justamente o que a Fase 1 quer acabar: depois da 5a queda o
+// supervisor cruzava os bracos com a escuta no chao. Quem separa "religar
+// resolve" de "religar nunca resolve" agora e o CODIGO DE SAIDA, e nao um
+// contador de quedas.
+//
+// CONTRATO COM O BOT (o lado do bot e a frente do bot.js):
+//
+//     0   parada combinada, encerrou direito
+//    10   passageira: rede, socket, watchdog, limite interno de reconexao
+//    20   sem volta: deslogada, conflito de sessao, sessao invalida
+//    30   ambiente quebrado: banco em uso, reconcile falhando, .env faltando
+//   outro tratado como passageiro, com o numero cru dentro do aviso
+//
+// Hoje o bot sai com 1 nos CINCO casos ruins: sessao encerrada pelo WhatsApp
+// (bot.js:2945), conflito (bot.js:2938), reconcile falhado no boot
+// (bot.js:2819) e depois de processar (bot.js:3454), limite interno de
+// reconexao (bot.js:2984) e erro fatal de inicializacao (bot.js:2966). Religar
+// resolve dois deles e nunca vai resolver os outros.
+//
+// CODIGOS DO WINDOWS, que nao sao decisao do bot (mataram ele de fora):
+//   1073807364  0x40010004  encerrado no desligamento ou no logoff do Windows
+//   3221225786  0xC000013A  Ctrl+C ou console fechado
+//   3221225794  0xC0000142  falha de inicializacao de DLL (usuario deslogando)
+// Foi o 1073807364 que apareceu em 14/08/2026 as 10:41.
+const SAIDA_LIMPA = 0;
+const SAIDA_PASSAGEIRA = 10;
+const SAIDA_SEM_VOLTA = 20;
+const SAIDA_AMBIENTE = 30;
+
+const CODIGOS_DO_WINDOWS = new Set([1073807364, 3221225786, 3221225794]);
+
+// Escada de espera, e NUNCA desistir de uma queda passageira.
+const ESPERAS_RELIGADA_MS = [15000, 30000, 60000, 120000, 300000];
 const JANELA_RELIGADAS_MS = 30 * 60 * 1000;
-const ESPERA_ANTES_DE_RELIGAR_MS = 15000;
+const ESPERA_QUEDA_DO_WINDOWS_MS = 5000;
+const ESPERA_AMBIENTE_MS = 300000;
+const MAX_QUEDAS_DE_AMBIENTE = 3;
+const INTERVALO_MINIMO_AVISO_QUEDA_MS = 30 * 60 * 1000;
 
 let quedasRecentes = [];
 let timerReligar = null;
+let ultimoAvisoDeQuedaEm = 0;
+
+function esperaDaProximaReligada(quantasQuedas) {
+  const i = Math.min(Math.max(quantasQuedas, 1) - 1, ESPERAS_RELIGADA_MS.length - 1);
+  return ESPERAS_RELIGADA_MS[i];
+}
+
+function classificarSaida(code, signal) {
+  if (signal) return "do_windows"; // kill(), taskkill, Restart Manager
+  if (code === null) return "do_windows";
+  if (CODIGOS_DO_WINDOWS.has(code)) return "do_windows";
+  if (code === SAIDA_LIMPA) return "limpa";
+  if (code === SAIDA_PASSAGEIRA) return "passageira";
+  if (code === SAIDA_SEM_VOLTA) return "sem_volta";
+  if (code === SAIDA_AMBIENTE) return "ambiente";
+  return "desconhecida";
+}
+
+// Le so o fim do arquivo: bot.log pode ter 5 MB e ler tudo por causa de duas
+// frases seria desperdicio.
+function fimDoArquivo(caminho, bytes) {
+  let fd;
+  try {
+    fd = fs.openSync(caminho, "r");
+    const tamanho = fs.fstatSync(fd).size;
+    const quanto = Math.min(bytes, tamanho);
+    const buffer = Buffer.alloc(quanto);
+    fs.readSync(fd, buffer, 0, quanto, tamanho - quanto);
+    return buffer.toString("utf8");
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+// PONTE enquanto o bot ainda sai com 1 para tudo. As duas mortes sem volta
+// deixam uma frase inconfundivel nas ultimas linhas do log, imediatamente antes
+// do process.exit. Assim o supervisor ja sabe separar as quedas HOJE, sem
+// esperar a mudanca do lado do bot.
+const FRASES_SEM_VOLTA = [
+  "Sessao encerrada pelo WhatsApp",
+  "Conflito de sessao detectado",
+];
+
+function pistaDeSessaoMortaNoLog() {
+  const fim = fimDoArquivo(LOG_FILE, 2000);
+  return FRASES_SEM_VOLTA.some((frase) => fim.includes(frase));
+}
 
 // Cancela uma religada agendada. Essencial: se voce abrir o WhatsApp logo
 // depois de uma queda, o pedido de desligar precisa cancelar a religada,
@@ -478,49 +605,141 @@ function cancelarReligada(motivo) {
   log(`religada automatica cancelada (${motivo})`);
 }
 
-function religarAposQueda(code) {
-  const agoraMs = Date.now();
-  quedasRecentes = quedasRecentes.filter((t) => agoraMs - t < JANELA_RELIGADAS_MS);
-  quedasRecentes.push(agoraMs);
-
-  if (quedasRecentes.length > MAX_RELIGADAS) {
-    log(`bot caiu ${quedasRecentes.length}x em 30min; nao vou religar sozinho`);
-    notificar(
-      "Bot caindo repetidamente",
-      `O bot caiu ${quedasRecentes.length} vezes em 30 minutos (ultimo codigo ${code}). Parei de religar sozinho para nao ficar num ciclo. Precisa olhar o bot.log.`,
-      { prioridade: 5, tags: "rotating_light" },
-    );
-    return;
-  }
-
-  log(`bot caiu (codigo ${code}); religando em ${ESPERA_ANTES_DE_RELIGAR_MS / 1000}s`);
-
-  // Uma queda isolada, com religada automatica, nao precisa te interromper.
-  // So avisamos a partir da segunda vez, que ja indica problema de verdade.
-  if (quedasRecentes.length > 1) {
-    notificar(
-      "Bot caiu e voltou",
-      `O bot encerrou sozinho (codigo ${code}) e ja religou. Foi a ${quedasRecentes.length}a vez em 30 minutos.`,
-      { prioridade: 4, tags: "warning" },
-    );
-  }
-
+function agendarReligada(esperaMs, motivo) {
   clearTimeout(timerReligar);
+
   timerReligar = setTimeout(async () => {
     timerReligar = null;
 
     if (botEstaVivo() || estado === "parando" || estado === "iniciando") return;
 
-    const r = await ligarBot("religada automatica apos queda");
+    // A intencao tem a ultima palavra: se ela desligou nesses 15s (ou 5min), a
+    // religada nao acontece.
+    if (!lerIntencao().ligada) {
+      log("religada cancelada: a intencao diz que a escuta deve ficar desligada");
+      return;
+    }
+
+    const r = await ligarBot(`religada automatica (${motivo})`);
     log(`religada automatica: ${r.mensagem}`);
 
-    if (!r.ok) {
-      await notificar("Nao consegui religar o bot", r.mensagem, {
-        prioridade: 5,
-        tags: "rotating_light",
-      });
-    }
-  }, ESPERA_ANTES_DE_RELIGAR_MS);
+    // De proposito sem aviso aqui: se falhou, o reconcilio da intencao continua
+    // tentando de 2 em 2 minutos e e ele que avisa, sem duplicar mensagem.
+  }, esperaMs);
+}
+
+// PARAR de religar e uma decisao seria: fica gravada no disco (para o vigia nao
+// desfazer) e sai com prioridade maxima e passo a passo.
+async function pararDeReligar(tipo, code, signal) {
+  const passos =
+    tipo === "sem_volta"
+      ? [
+          "1. A escuta perdeu a sessao do WhatsApp. Religar nao resolve.",
+          "2. Feche qualquer WhatsApp Web e WhatsApp Desktop aberto neste computador.",
+          "3. Me chame no chat e diga: a escuta perdeu a sessao.",
+          "4. Eu subo a escuta com a tela aberta, o QR aparece, e voce escaneia no celular em Aparelhos conectados.",
+          "NAO apague a pasta auth por conta propria: e ela que guarda a sessao.",
+        ]
+      : [
+          "1. Nao ha nada para voce fazer agora, e nao adianta ligar de novo.",
+          "2. Me chame no chat e diga: a escuta parou por erro de ambiente.",
+          `3. O codigo de saida foi ${code}${signal ? ` (sinal ${signal})` : ""}.`,
+        ];
+
+  gravarIntencao({
+    ligada: false,
+    bloqueada: true,
+    motivo: tipo === "sem_volta" ? "sessao_invalida" : "ambiente_quebrado",
+    codigo: code,
+    origem: "supervisor: parei de religar",
+  });
+
+  log(`PAREI DE RELIGAR (${tipo}, codigo ${code}); intencao bloqueada`);
+
+  await notificar(
+    tipo === "sem_volta"
+      ? "A ESCUTA PERDEU A SESSAO DO WHATSAPP"
+      : "A ESCUTA NAO CONSEGUE SUBIR",
+    `Parei de religar de proposito, porque religar nao resolve este caso.\n\n${passos.join("\n")}\n\nEnquanto isso: nada e enviado e nada e recebido pelo sistema. As mensagens continuam chegando no seu celular normalmente.`,
+    { prioridade: 5, tags: "rotating_light" },
+  );
+}
+
+async function religarAposQueda(code, signal) {
+  let tipo = classificarSaida(code, signal);
+
+  // Ponte enquanto o bot ainda sai com 1 para tudo.
+  if (
+    (tipo === "desconhecida" || tipo === "passageira") &&
+    pistaDeSessaoMortaNoLog()
+  ) {
+    log(`saida ${code} reclassificada como sem volta (pista no fim do bot.log)`);
+    tipo = "sem_volta";
+  }
+
+  if (tipo === "sem_volta") {
+    await pararDeReligar("sem_volta", code, signal);
+    return;
+  }
+
+  // Encerrou direito sem ninguem pedir: nao e queda, nao entra na escada. O
+  // reconcilio da intencao sobe de novo na proxima checagem de minuto.
+  if (tipo === "limpa") {
+    log("bot encerrou limpo (codigo 0) sem pedido de parada; a intencao decide");
+    return;
+  }
+
+  // Morte de fora: desligamento ou logoff do Windows, taskkill, antivirus. Nao
+  // e defeito da escuta, entao NAO gasta a escada de espera e volta rapido. Se
+  // a maquina inteira esta caindo, este aviso nem sai, e quem resolve e a
+  // intencao no disco mais a tarefa do Windows (item 1.9).
+  if (tipo === "do_windows") {
+    log(`bot encerrado por fora (codigo ${code}, sinal ${signal}); religando em 5s`);
+
+    await notificar(
+      "A escuta foi encerrada por fora",
+      `Alguem ou o proprio Windows encerrou a escuta (codigo ${code}). Esse e o codigo que aparece quando o computador desliga ou a sessao e deslogada. Vou subir de novo em 5 segundos.`,
+      { prioridade: 3, tags: "warning" },
+    );
+
+    agendarReligada(ESPERA_QUEDA_DO_WINDOWS_MS, `saida do Windows ${code}`);
+    return;
+  }
+
+  const agoraMs = Date.now();
+  quedasRecentes = quedasRecentes.filter((t) => agoraMs - t < JANELA_RELIGADAS_MS);
+  quedasRecentes.push(agoraMs);
+
+  if (tipo === "ambiente" && quedasRecentes.length > MAX_QUEDAS_DE_AMBIENTE) {
+    await pararDeReligar("ambiente", code, signal);
+    return;
+  }
+
+  const espera =
+    tipo === "ambiente"
+      ? ESPERA_AMBIENTE_MS
+      : esperaDaProximaReligada(quedasRecentes.length);
+
+  log(
+    `bot caiu (codigo ${code}, ${tipo}, ${quedasRecentes.length}a em 30min); religando em ${espera / 1000}s`,
+  );
+
+  // Ela ja foi queimada por 26 reinicios em um dia: um aviso a cada 30 minutos
+  // no maximo, sempre com a contagem, em vez de um aviso por queda.
+  if (
+    quedasRecentes.length > 1 &&
+    agoraMs - ultimoAvisoDeQuedaEm > INTERVALO_MINIMO_AVISO_QUEDA_MS
+  ) {
+    ultimoAvisoDeQuedaEm = agoraMs;
+
+    await notificar(
+      "A escuta esta caindo e voltando",
+      `Foram ${quedasRecentes.length} quedas em 30 minutos (ultimo codigo ${code}). Estou religando com espera crescente e nao vou desistir. O que chegar continua sendo registrado.`,
+      { prioridade: 4, tags: "warning" },
+    );
+  }
+
+  agendarReligada(espera, `queda ${tipo} (codigo ${code})`);
 }
 
 function cancelarPerguntaReligar() {
@@ -639,7 +858,9 @@ async function rodarMotor(origem) {
     // 1. O bot segura o banco. Sem desligar, o pipeline nem abre o arquivo.
     if (botEstavaLigado) {
       log("motor: desligando o bot para liberar o banco");
-      const parada = await desligarBot("motor");
+      // A escuta cai aqui por necessidade tecnica (o banco tem lock exclusivo),
+      // nao por decisao dela: a intencao continua dizendo "ligada".
+      const parada = await desligarBot("motor", { manterIntencao: true });
       passos.push(`bot desligado: ${parada.mensagem}`);
 
       if (!parada.ok) {
@@ -708,15 +929,38 @@ async function rodarMotor(origem) {
 
     const resumo = await resumoDaFila();
     const minutos = ((Date.now() - inicio) / 60000).toFixed(1);
-    ultimaRodadaMotor = { quando: agora(), ok: true, passos };
 
-    await notificar(
-      "Motor rodou",
-      `Atualizei os dados em ${minutos} min.\n\n${resumo}\n\n${passos.join("\n")}`,
-      { tags: "gear" },
+    // Um passo que falhou aqui nao derruba a rodada inteira, mas nao pode sair
+    // debaixo de um titulo de sucesso: o "FALHOU" ficava escondido no meio da
+    // lista de passos e o aviso no celular dizia, mesmo assim, "Motor rodou".
+    const passosQueFalharam = passos.filter((linha) =>
+      String(linha).includes("FALHOU"),
     );
 
-    return { ok: true, mensagem: "Motor concluido.", passos, resumo };
+    ultimaRodadaMotor = {
+      quando: agora(),
+      ok: passosQueFalharam.length === 0,
+      passos,
+    };
+
+    await notificar(
+      passosQueFalharam.length
+        ? `Motor rodou, mas ${passosQueFalharam.length} passo(s) falharam`
+        : "Motor rodou",
+      `Atualizei os dados em ${minutos} min.\n\n${resumo}\n\n${passos.join("\n")}`,
+      passosQueFalharam.length
+        ? { prioridade: 4, tags: "warning" }
+        : { tags: "gear" },
+    );
+
+    return {
+      ok: passosQueFalharam.length === 0,
+      mensagem: passosQueFalharam.length
+        ? `Motor terminou com ${passosQueFalharam.length} passo(s) falhando: ${passosQueFalharam.join("; ")}`
+        : "Motor concluido.",
+      passos,
+      resumo,
+    };
   } catch (erro) {
     const msg = erro?.message || String(erro);
     log(`motor: FALHOU - ${msg}`);
@@ -732,7 +976,15 @@ async function rodarMotor(origem) {
     motorRodando = false;
 
     // 5. Devolver o bot ao estado em que estava. Se estava ligado, religa.
-    if (botEstavaLigado && !botEstaVivo()) {
+    //
+    // Com a intencao no disco aparece um caso novo: ela pediu para desligar no
+    // meio da rodada. Antes o motor religava por cima do pedido dela, porque so
+    // olhava o estado de antes. Agora a ultima palavra e a dela.
+    const intencaoAoFim = lerIntencao();
+
+    if (botEstavaLigado && !botEstaVivo() && !intencaoAoFim.ligada) {
+      log("motor: nao religo, voce pediu para desligar durante a rodada");
+    } else if (botEstavaLigado && !botEstaVivo()) {
       log("motor: religando o bot");
       const r = await ligarBot("motor");
       log(`motor: ${r.mensagem}`);
@@ -857,6 +1109,174 @@ function lerEstadoPublicadoPeloBot() {
   }
 }
 
+// ============================================================
+// A ESCUTA VIVA, MAS DE ASA QUEBRADA (item 1.7)
+// ============================================================
+//
+// Hoje, quando o reconcile falha, o bot se mata: bot.js:2819 no boot e
+// bot.js:3454 depois de processar. O supervisor conta queda e religa; o boot
+// roda o MESMO reconcile, que falha de novo. Era um moinho de 5 quedas em
+// poucos minutos que terminava em silencio, com a escuta no chao por um
+// problema que nao tem nada a ver com receber mensagem.
+//
+// Com o item 1.7 a escuta fica de pe e para SO de disparar campanha. Para o
+// supervisor isso muda o dever: nao existe mais queda para religar, e passa a
+// existir um estado novo que ninguem pode deixar passar, "esta recebendo mas
+// nao esta enviando". Quem conta isso e o batimento.
+//
+// O caminho e calculado na hora do uso, e nao aqui: PASTA_SUGESTOES esta no
+// .env e so e declarada na linha 1121. Mesmo motivo de caminhoDoEstado().
+function caminhoDoBatimento() {
+  return (
+    process.env.ARQUIVO_BATIMENTO ||
+    path.join(PASTA_SUGESTOES, "..", "batimento.json")
+  );
+}
+
+function lerBatimento() {
+  try {
+    const b = JSON.parse(fs.readFileSync(caminhoDoBatimento(), "utf8"));
+    const quandoMs = Date.parse(b.quando);
+
+    return {
+      ...b,
+      idadeSegundos: Number.isFinite(quandoMs)
+        ? Math.round((Date.now() - quandoMs) / 1000)
+        : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+const AVISO_DEGRADADO_CADA_MS = 60 * 60 * 1000;
+let ultimoAvisoDegradado = 0;
+let degradadoDesde = null;
+
+async function conferirModoDegradado() {
+  const b = lerBatimento();
+
+  // Batimento velho nao e assunto daqui: escuta morta e o reconcilio da
+  // intencao que resolve. Aqui olhamos so escuta VIVA e de asa quebrada.
+  if (
+    !b ||
+    !botEstaVivo() ||
+    (b.idadeSegundos !== null && b.idadeSegundos > 180)
+  ) {
+    return;
+  }
+
+  if (b.modo !== "degradado") {
+    if (degradadoDesde) {
+      log(`escuta saiu do modo degradado (estava assim desde ${degradadoDesde})`);
+      degradadoDesde = null;
+      ultimoAvisoDegradado = 0;
+    }
+    return;
+  }
+
+  const agoraMs = Date.now();
+  const primeiraVez = !degradadoDesde;
+  if (primeiraVez) degradadoDesde = b.desde || agora();
+
+  if (!primeiraVez && agoraMs - ultimoAvisoDegradado < AVISO_DEGRADADO_CADA_MS) {
+    return;
+  }
+  ultimoAvisoDegradado = agoraMs;
+
+  await notificar(
+    "A escuta esta recebendo, mas nao esta enviando",
+    `Ela continua ligada e registrando tudo que chega. O que parou foi o disparo de campanha, por causa de: ${b.motivo || "motivo nao informado"} (desde ${degradadoDesde}).\n\nNada foi perdido e nada saiu duplicado. A rodada do motor das 09h ou das 15h roda o reconcile com a escuta desligada e normalmente resolve. Se depois disso continuar assim, me chame no chat.`,
+    { prioridade: primeiraVez ? 4 : 3, tags: "warning" },
+  );
+}
+
+// ============================================================
+// LEMBRETE DAS PENDENCIAS (item 2.6)
+// ============================================================
+//
+// Decisao dela em 14/08/2026: "quero ser lembrada de novo, depois de alguns
+// minutos, ate que decidir algo", e em 18/08: fica quieto a noite, volta de
+// manha, e no fim de semana funciona normal.
+//
+// O aviso da mensagem em si continua INSTANTANEO (sai na chegada, pelo bot).
+// Isto aqui e outra coisa: a cutucada de quem ja foi avisada e ainda nao
+// decidiu.
+const LEMBRETE_CADA_MS = 30 * 60 * 1000;
+const LEMBRETE_HORA_INICIO = 8;
+const LEMBRETE_HORA_FIM = 21;
+
+let ultimoLembretePendencia = 0;
+
+function contarPendenciasAbertas() {
+  try {
+    // Calculado aqui de proposito: PASTA_SUGESTOES e um const declarado bem
+    // mais abaixo neste arquivo, e usa-lo antes da declaracao derrubaria o
+    // supervisor com ReferenceError na primeira checagem de minuto.
+    const pasta =
+      process.env.PASTA_SUGESTOES || path.join(BOT_DIR, "sugestoes");
+
+    if (!fs.existsSync(pasta)) return { abertas: 0, maisAntiga: null };
+
+    let abertas = 0;
+    let maisAntiga = null;
+
+    for (const nome of fs.readdirSync(pasta)) {
+      if (!nome.startsWith("pendencia-") || !nome.endsWith(".json")) continue;
+
+      try {
+        const p = JSON.parse(fs.readFileSync(path.join(pasta, nome), "utf8"));
+        if (p.status !== "aberta") continue;
+
+        abertas++;
+        if (!maisAntiga || p.quando < maisAntiga) maisAntiga = p.quando;
+      } catch {}
+    }
+
+    return { abertas, maisAntiga };
+  } catch {
+    return { abertas: 0, maisAntiga: null };
+  }
+}
+
+async function conferirPendenciasParadas() {
+  const hora = new Date().getHours();
+  if (hora < LEMBRETE_HORA_INICIO || hora >= LEMBRETE_HORA_FIM) return;
+
+  const { abertas, maisAntiga } = contarPendenciasAbertas();
+  if (!abertas) {
+    ultimoLembretePendencia = 0;
+    return;
+  }
+
+  const agoraMs = Date.now();
+  if (agoraMs - ultimoLembretePendencia < LEMBRETE_CADA_MS) return;
+  ultimoLembretePendencia = agoraMs;
+
+  const espera = maisAntiga
+    ? Math.round((agoraMs - Date.parse(maisAntiga)) / 60000)
+    : null;
+
+  const quanto =
+    espera === null
+      ? ""
+      : espera < 60
+        ? `
+
+A mais antiga esta esperando ha ${espera} minutos.`
+        : `
+
+A mais antiga esta esperando ha ${Math.round(espera / 60)} horas.`;
+
+  await notificar(
+    abertas === 1 ? "1 mensagem esperando sua decisao" : `${abertas} mensagens esperando sua decisao`,
+    `Nada foi respondido ainda, porque nada sai sem voce.${quanto}
+
+Abra a conversa comigo quando puder que eu te mostro todas com o rascunho pronto.`,
+    { prioridade: 3, tags: "raising_hand" },
+  );
+}
+
 // Horarios em que o bot deve subir sozinho (ex.: "09:30").
 const LIGAR_BOT_HORARIOS = String(process.env.LIGAR_BOT_HORARIOS || "")
   .split(",")
@@ -884,6 +1304,75 @@ const ARQUIVO_MARCA_LIGADA =
 const ARQUIVO_MARCA_MOTOR =
   process.env.ARQUIVO_RODADA_MOTOR ||
   path.join(path.dirname(LOG_FILE), "ultima-rodada-motor.txt");
+
+// ============================================================
+// INTENCAO: "a escuta DEVERIA estar ligada agora"
+// ============================================================
+//
+// As marcas acima respondem outra pergunta: "eu ja cuidei do horario de hoje?".
+// Sao perguntas diferentes, e foi essa confusao que custou 5h30 no dia
+// 14/08/2026. As 10:41 o Windows matou o bot e o supervisor junto. Quando o
+// supervisor voltou, conferirLigadaAutomatica leu a marca, viu que o horario de
+// hoje ja tinha sido cuidado as 08:00 e saiu na linha 981 sem fazer nada. A
+// marca estava CERTA. O problema e que ninguem estava perguntando se a escuta
+// deveria estar no ar naquele instante.
+//
+// Fica em BOT_DIR junto de PARAR.flag e PAUSA.flag: e o mesmo tipo de estado
+// combinado entre processos, e o vigia externo sabe achar essa pasta.
+const ARQUIVO_INTENCAO =
+  process.env.ARQUIVO_INTENCAO || path.join(BOT_DIR, "intencao-escuta.json");
+
+// Ausente = ligada. O normal deste sistema e estar no ar (liga as 08h, envia das
+// 10h as 19h): na primeira subida com esta versao, "nao sei" tem que virar
+// "sobe", e nao "fica no chao".
+function lerIntencao() {
+  try {
+    const i = JSON.parse(fs.readFileSync(ARQUIVO_INTENCAO, "utf8"));
+    return {
+      ligada: i.ligada !== false,
+      bloqueada: Boolean(i.bloqueada),
+      motivo: i.motivo || null,
+      codigo: i.codigo ?? null,
+      origem: i.origem || null,
+      quando: i.quando || null,
+    };
+  } catch {
+    return {
+      ligada: true,
+      bloqueada: false,
+      motivo: null,
+      codigo: null,
+      origem: null,
+      quando: null,
+    };
+  }
+}
+
+// Grava .tmp e renomeia, igual a caixa de respostas: o vigia le este arquivo e
+// nunca pode pegar ele pela metade.
+function gravarIntencao(dados) {
+  const conteudo = {
+    ligada: Boolean(dados.ligada),
+    bloqueada: Boolean(dados.bloqueada),
+    motivo: dados.motivo || null,
+    codigo: dados.codigo ?? null,
+    origem: dados.origem || null,
+    quando: agora(),
+  };
+
+  try {
+    const temporario = `${ARQUIVO_INTENCAO}.tmp`;
+    fs.writeFileSync(temporario, JSON.stringify(conteudo, null, 2), "utf8");
+    fs.renameSync(temporario, ARQUIVO_INTENCAO);
+    log(
+      `intencao: escuta ${conteudo.ligada ? "LIGADA" : "desligada"}${conteudo.bloqueada ? " e BLOQUEADA" : ""} (${conteudo.origem})`,
+    );
+  } catch (erro) {
+    // Nao pode derrubar nada: no pior caso perdemos a reconciliacao, que e rede
+    // de seguranca, e o supervisor continua se comportando como hoje.
+    log(`aviso ao gravar a intencao: ${erro?.message || erro}`);
+  }
+}
 
 function diaDeHoje(d = new Date()) {
   return [
@@ -987,6 +1476,20 @@ async function conferirLigadaAutomatica(gatilho) {
     return;
   }
 
+  // O horario vencido diz "a escuta deve estar no ar a partir de agora", e isso
+  // e intencao, nao marca de horario. Gravar nos dois casos (ligada ou nao) e o
+  // que faz o horario das 08:00 valer para o dia inteiro em vez de valer so
+  // para aquele minuto.
+  const intencaoDoHorario = lerIntencao();
+
+  if (!intencaoDoHorario.bloqueada) {
+    gravarIntencao({
+      ligada: true,
+      bloqueada: false,
+      origem: `horario ${horario} (${gatilho})`,
+    });
+  }
+
   if (botEstaVivo()) {
     marcarHorarioCuidado(ARQUIVO_MARCA_LIGADA, horario, "bot ja estava ligado");
     log(`ligar automatico ${horario}: o bot ja estava ligado`);
@@ -994,7 +1497,8 @@ async function conferirLigadaAutomatica(gatilho) {
   }
 
   // Marca antes de ligar: o horario de hoje so pode ser resolvido uma vez.
-  // Assim um desligar manual seu depois disso continua valendo ate amanha.
+  // Quem insiste depois disso e o reconcilio da intencao, que nao depende de
+  // horario nenhum e por isso cobre a queda do meio da tarde.
   marcarHorarioCuidado(ARQUIVO_MARCA_LIGADA, horario, `ligada automatica (${gatilho})`);
   log(`ligar automatico: subindo o bot (horario ${horario}, ${gatilho})`);
 
@@ -1014,13 +1518,98 @@ async function conferirLigadaAutomatica(gatilho) {
   }
 }
 
-function agendarLigarBot() {
-  if (!LIGAR_BOT_HORARIOS.length) {
-    log("ligar automatico: nenhum horario configurado");
+// ============================================================
+// RECONCILIAR A INTENCAO COM A REALIDADE
+// ============================================================
+//
+// Regra de ouro: este reconcilio so LIGA, nunca desliga. Desligar sozinho por
+// causa de um arquivo seria inventar um jeito novo de perder mensagem. Quando a
+// intencao diz "desligada" e a escuta esta no ar, nao fazemos nada.
+const ESPERA_MINIMA_RECONCILIO_MS = 90 * 1000;
+let ultimaTentativaReconcilio = 0;
+let falhasSeguidasReconcilio = 0;
+
+async function reconciliarIntencao(gatilho) {
+  const intencao = lerIntencao();
+  if (!intencao.ligada || intencao.bloqueada) return;
+
+  if (botEstaVivo()) {
+    falhasSeguidasReconcilio = 0;
     return;
   }
 
-  log(`ligar automatico: horarios -> ${LIGAR_BOT_HORARIOS.join(", ")}`);
+  // Quem esta no comando agora nao pode ser atropelado:
+  //   o motor derruba a escuta de proposito e a devolve no fim;
+  //   uma religada com espera crescente ja esta marcada;
+  //   "parando" e "iniciando" sao transicao, nao ausencia.
+  if (motorRodando) return;
+  if (timerReligar) return;
+  if (estado === "parando" || estado === "iniciando") return;
+
+  // Protecao contra DUAS escutas. O supervisor pode ter sido reiniciado com o
+  // bot antigo ainda vivo e orfao segurando o banco: nesse caso botProc e null
+  // e "nao esta vivo" e mentira. Quem desmente e o batimento.
+  const batimento = lerBatimento();
+  if (
+    batimento &&
+    batimento.conexao !== "encerrado" &&
+    batimento.idadeSegundos !== null &&
+    batimento.idadeSegundos < 90
+  ) {
+    log(
+      `reconcilio da intencao: existe escuta viva fora do meu controle (PID ${batimento.pid}, batimento de ${batimento.idadeSegundos}s); nao vou subir outra`,
+    );
+    return;
+  }
+
+  const agoraMs = Date.now();
+  if (agoraMs - ultimaTentativaReconcilio < ESPERA_MINIMA_RECONCILIO_MS) return;
+  ultimaTentativaReconcilio = agoraMs;
+
+  log(`reconcilio da intencao: a escuta deveria estar ligada (${gatilho}); subindo`);
+  const r = await ligarBot(`reconcilio da intencao (${gatilho})`);
+
+  if (r.ok) {
+    if (falhasSeguidasReconcilio > 0) {
+      await notificar(
+        "A escuta voltou",
+        `Ela estava fora do ar e eu subi de novo. Tentativas antes de conseguir: ${falhasSeguidasReconcilio}.`,
+        { prioridade: 3, tags: "arrow_up" },
+      );
+    }
+    falhasSeguidasReconcilio = 0;
+    return;
+  }
+
+  falhasSeguidasReconcilio++;
+  log(
+    `reconcilio da intencao falhou (${falhasSeguidasReconcilio}a vez): ${r.mensagem}`,
+  );
+
+  // Avisar sem virar barulho: ela ja foi queimada por 26 reinicios em um dia.
+  // Um aviso na primeira falha, outro na quinta, outro na quinquagesima.
+  if ([1, 5, 50].includes(falhasSeguidasReconcilio)) {
+    await notificar(
+      "Nao estou conseguindo subir a escuta",
+      `Tentei ${falhasSeguidasReconcilio} vez(es) e nao consegui: ${r.mensagem}\n\nVou continuar tentando a cada 2 minutos, sem desistir. Enquanto isso nada e recebido e nada e enviado.`,
+      {
+        prioridade: falhasSeguidasReconcilio >= 5 ? 5 : 4,
+        tags: "rotating_light",
+      },
+    );
+  }
+}
+
+function agendarLigarBot() {
+  // ATENCAO ao "return" que estava aqui: com LIGAR_BOT_HORARIOS vazio, a
+  // checagem por minuto nem era criada. A partir da Fase 1 essa checagem e o
+  // unico batimento do proprio supervisor (reconcilio da intencao, pausa
+  // esquecida, escuta degradada), entao ela nao pode mais depender de horario.
+  if (!LIGAR_BOT_HORARIOS.length) {
+    log("ligar automatico: nenhum horario configurado (a checagem de minuto continua)");
+  } else {
+    log(`ligar automatico: horarios -> ${LIGAR_BOT_HORARIOS.join(", ")}`);
+  }
 
   // A comparacao e "ja passou do horario e ainda nao liguei hoje", e nao o
   // minuto exato. Com o PC dormindo ou desligado os timers do Node nao correm,
@@ -1032,11 +1621,45 @@ function agendarLigarBot() {
   // computador e a mudanca de horario. A primeira roda ja na subida do
   // supervisor: um boot depois das 08:00 tem que ligar o bot na hora, e nao
   // esperar o dia seguinte.
-  const conferir = (gatilho) =>
-    conferirLigadaAutomatica(gatilho).catch((erro) =>
-      log(`ligar automatico falhou: ${erro?.message || erro}`),
-    );
+  // Ordem de proposito: primeiro levantar a escuta, que e o que ela sente,
+  // depois o horario da manha, depois os avisos. Cada passo tem o try dele: um
+  // aviso que falha nao pode impedir a escuta de subir.
+  let checagemEmAndamento = false;
 
+  const conferir = async (gatilho) => {
+    if (checagemEmAndamento) return;
+    checagemEmAndamento = true;
+
+    const passos = [
+      ["reconcilio da intencao", () => reconciliarIntencao(gatilho)],
+      ["ligada automatica", () => conferirLigadaAutomatica(gatilho)],
+      ["pausa esquecida", () => conferirPausaEsquecida()],
+      ["escuta degradada", () => conferirModoDegradado()],
+      // Drena o que nao conseguiu sair antes. Sem isto o modulo grava e
+      // ninguem tenta de novo: o aviso ficaria no disco para sempre.
+      ["pendencias paradas", () => conferirPendenciasParadas()],
+      ["fila de avisos", async () => {
+        const sairam = await filaDeAvisos.drenar();
+        if (sairam > 0) log(`fila de avisos: ${sairam} aviso(s) atrasado(s) sairam agora`);
+      }],
+    ];
+
+    try {
+      for (const [nome, executar] of passos) {
+        try {
+          await executar();
+        } catch (erro) {
+          log(`checagem de minuto: ${nome} falhou - ${erro?.message || erro}`);
+        }
+      }
+    } finally {
+      checagemEmAndamento = false;
+    }
+  };
+
+  // A primeira roda na subida do supervisor de proposito: um supervisor que
+  // volta as 16:08 com a intencao dizendo "ligada" tem que subir a escuta NA
+  // HORA, e nao esperar o dia seguinte. Era isso que faltava em 14/08.
   conferir("supervisor subiu");
   setInterval(() => conferir("checagem de minuto"), 60000);
 }
@@ -1315,6 +1938,94 @@ function enviosPausados() {
   }
 }
 
+// RESPOSTA A PERGUNTA DO ITEM 1.5: sim, a hora ja e gravada dentro do arquivo,
+// desde sempre, em pausarEnvios: "pausado por <origem> em <ISO>". Nao precisa de
+// arquivo novo nem de formato novo, basta ler o que ja esta la. A data de
+// modificacao e o plano B, para uma pausa criada a mao.
+//
+// Marcos escalonados de proposito: 30 minutos pega a pausa esquecida, e 2h e 6h
+// insistem sem transformar um dia de WhatsApp aberto em 12 avisos iguais.
+const PAUSA_AVISO_MARCOS_MINUTOS = String(
+  process.env.PAUSA_AVISO_MARCOS || "30,120,360",
+)
+  .split(",")
+  .map((n) => Number(String(n).trim()))
+  .filter((n) => Number.isFinite(n) && n > 0)
+  .sort((a, b) => a - b);
+
+function lerPausa() {
+  let bruto;
+  try {
+    bruto = fs.readFileSync(PAUSA_FILE, "utf8");
+  } catch {
+    return { pausado: false, desde: null, origem: null, minutos: 0 };
+  }
+
+  const m = /em (\d{4}-\d{2}-\d{2}T[\d:.]+Z)/.exec(bruto);
+  let desdeMs = m ? Date.parse(m[1]) : NaN;
+
+  if (!Number.isFinite(desdeMs)) {
+    try {
+      desdeMs = fs.statSync(PAUSA_FILE).mtimeMs;
+    } catch {
+      desdeMs = Date.now();
+    }
+  }
+
+  const origem =
+    (/pausado por ([^\n]*?) em /.exec(bruto) || [])[1] || "origem nao registrada";
+
+  return {
+    pausado: true,
+    desde: new Date(desdeMs).toISOString(),
+    origem,
+    minutos: Math.floor((Date.now() - desdeMs) / 60000),
+  };
+}
+
+// Guardado por instancia de pausa (a hora do "desde"), e nao num booleano: uma
+// pausa nova precisa re-armar os avisos.
+let marcosDePausaAvisados = { desde: null, avisados: [] };
+
+async function conferirPausaEsquecida() {
+  const pausa = lerPausa();
+
+  if (!pausa.pausado) {
+    marcosDePausaAvisados = { desde: null, avisados: [] };
+    return;
+  }
+
+  if (marcosDePausaAvisados.desde !== pausa.desde) {
+    marcosDePausaAvisados = { desde: pausa.desde, avisados: [] };
+  }
+
+  const vencidos = PAUSA_AVISO_MARCOS_MINUTOS.filter(
+    (marco) =>
+      pausa.minutos >= marco && !marcosDePausaAvisados.avisados.includes(marco),
+  );
+  if (!vencidos.length) return;
+
+  const marco = vencidos[vencidos.length - 1];
+  marcosDePausaAvisados.avisados.push(...vencidos);
+
+  const quanto =
+    marco < 60 ? `${marco} minutos` : `${Math.round(marco / 60)} horas`;
+
+  await notificar(
+    "Os envios continuam pausados",
+    `Faz ${quanto} que os envios estao pausados (a pausa veio de: ${pausa.origem}).\n\n` +
+      (botEstaVivo()
+        ? "A escuta esta ligada e recebendo normalmente. So os envios estao parados: nenhuma campanha e nenhuma resposta aprovada sai enquanto isso."
+        : "E a escuta tambem esta desligada agora.") +
+      "\n\nSe voce nao esta mais no WhatsApp, libere com o atalho Retomar.",
+    {
+      prioridade: 4,
+      tags: "pause_button",
+      acoes: acaoNtfy("Liberar envios", "/retomar"),
+    },
+  );
+}
+
 // A retomada nao e imediata: esperamos alguns segundos antes de liberar de
 // verdade. Motivo: o gatilho "app fechado" do iPhone dispara tambem quando o
 // WhatsApp so sai da frente por um instante (camera, galeria, link, tela
@@ -1389,12 +2100,33 @@ function retomarEnvios(origem) {
 }
 
 function statusAtual() {
+  const intencao = lerIntencao();
+  const batimento = lerBatimento();
+  const pausa = lerPausa();
+
+  // "bot" continua primeiro e com os mesmos valores de sempre: o vigia procura
+  // por "bot": "ligado" com expressao regular (vigia-supervisor.ps1:84 e 96).
   return {
     bot: botEstaVivo() ? "ligado" : "desligado",
     envios: enviosPausados() ? "pausados" : "liberados",
     estado,
     ha: tempoNoEstado(),
     pid: botProc?.pid ?? null,
+    intencao: intencao.ligada ? "ligada" : "desligada",
+    escuta_bloqueada: Boolean(intencao.bloqueada),
+    motivo_bloqueio: intencao.bloqueada ? intencao.motivo : null,
+    conexao: batimento?.conexao ?? null,
+    batimento_idade_s: batimento?.idadeSegundos ?? null,
+    modo: batimento?.modo ?? null,
+    motivo_modo: batimento?.motivo ?? null,
+    pausado_desde: pausa.pausado ? pausa.desde : null,
+    pausado_ha_min: pausa.pausado ? pausa.minutos : null,
+    // O vigia externo precisa deste campo: sem ele, ele religaria a escuta no
+    // meio da rodada do motor e o motor morreria com "o banco continua em uso
+    // por outro processo".
+    motor: motorRodando ? "rodando" : "parado",
+    avisos_esperando: filaDeAvisos.contarFila().esperando,
+    avisos_falhados: filaDeAvisos.contarFila().falhados,
     ultimo_motivo_parada: ultimoMotivoParada,
     ultima_saida: ultimaSaida,
     aguardando_confirmacao_religar: aguardandoConfirmacaoReligar,
@@ -1433,6 +2165,8 @@ const servidor = http.createServer(async (req, res) => {
       "/responder",
       "/pausar",
       "/retomar",
+      "/liberar",
+      "/reiniciar",
     ];
 
     if (rotasDeAcao.includes(rota) && req.method !== "POST") {
@@ -1446,7 +2180,59 @@ const servidor = http.createServer(async (req, res) => {
     }
 
     if (rota === "/ligar") {
-      const r = await ligarBot(origem);
+      // "forcar" existe so para desfazer um bloqueio de proposito. O vigia
+      // externo nunca manda forcar, entao ele nao consegue desfazer a decisao
+      // de parar de religar: ele recebe 409 e reporta.
+      const corpo = await lerCorpoJson(req);
+      const forcar =
+        Boolean(corpo?.forcar) || url.searchParams.get("forcar") === "1";
+
+      const r = await ligarBot(origem, { forcar });
+      responder(res, r.ok ? 200 : 409, { ...r, ...statusAtual() });
+      return;
+    }
+
+    // Destravar a escuta depois de um caso sem volta resolvido (sessao pareada
+    // de novo, WhatsApp Web fechado, banco liberado). E o unico caminho para
+    // desfazer um bloqueio, e ele existe para ser usado por ela, no chat ou no
+    // atalho, nunca por um processo automatico.
+    if (rota === "/reiniciar") {
+      // Existe porque o supervisor roda por tarefa do Windows em modo S4U:
+      // encerrar o processo de fora exige permissao de administrador, e pedir
+      // isso a ela a cada atualizacao de codigo nao e caminho. Aqui ele mesmo
+      // sai com codigo de falha, e a tarefa (RestartOnFailure, 1 min) o traz de
+      // volta ja com o codigo novo.
+      const bot = botEstaVivo();
+
+      responder(res, 200, {
+        ok: true,
+        mensagem: bot
+          ? "Desligue o bot antes de reiniciar o supervisor."
+          : "Vou sair agora; a tarefa do Windows me sobe de novo em ate 1 minuto.",
+        bot: bot ? "ligado" : "desligado",
+      });
+
+      if (bot) return;
+
+      log("reinicio pedido pela rota /reiniciar; saindo para a tarefa me subir");
+      setTimeout(() => process.exit(3), 300);
+      return;
+    }
+
+    if (rota === "/liberar") {
+      const antes = lerIntencao();
+
+      if (!antes.bloqueada) {
+        responder(res, 200, {
+          ok: true,
+          mensagem: "A escuta nao estava bloqueada.",
+          ...statusAtual(),
+        });
+        return;
+      }
+
+      log(`bloqueio liberado a mao (${origem}; o motivo era ${antes.motivo})`);
+      const r = await ligarBot(origem, { forcar: true });
       responder(res, r.ok ? 200 : 409, { ...r, ...statusAtual() });
       return;
     }
@@ -1481,7 +2267,31 @@ const servidor = http.createServer(async (req, res) => {
     }
 
     if (rota === "/sugestoes") {
-      responder(res, 200, { sugestoes: listarSugestoes() });
+      // O "onde" acompanha a lista de proposito: em 18/08/2026 esta rota
+      // devolveu vazio com o arquivo na pasta, e sem saber qual pasta ela
+      // estava olhando nao havia como diferenciar "nao achei" de "olhei no
+      // lugar errado".
+      let arquivosNaPasta = [];
+      let diagnostico = {};
+      try {
+        arquivosNaPasta = fs.readdirSync(PASTA_SUGESTOES);
+        const pai = path.join(PASTA_SUGESTOES, "..");
+        diagnostico = {
+          existe: fs.existsSync(PASTA_SUGESTOES),
+          pai_lista: fs.readdirSync(pai).slice(0, 12),
+          cwd: process.cwd(),
+          localappdata: process.env.LOCALAPPDATA || null,
+        };
+      } catch (erro) {
+        arquivosNaPasta = [`erro ao ler: ${erro?.message || erro}`];
+      }
+
+      responder(res, 200, {
+        sugestoes: listarSugestoes(),
+        onde: PASTA_SUGESTOES,
+        arquivos: arquivosNaPasta,
+        diagnostico,
+      });
       return;
     }
 
@@ -1612,10 +2422,24 @@ const servidor = http.createServer(async (req, res) => {
           .digest("hex")
           .slice(0, 24)}`;
 
+      // O endereco do WhatsApp nem sempre e o telefone + "@s.whatsapp.net":
+      // numero no formato antigo escreve de um endereco sem o nono digito.
+      // Quem chama pode ja saber o endereco certo (o das mensagens recebidas,
+      // por exemplo). Nesse caso ele vai junto e o bot nao precisa descobrir.
+      const jid = String(corpo.jid || "").trim();
+
+      if (jid && !/^\d{10,15}@(s\.whatsapp\.net|lid)$/.test(jid)) {
+        responder(res, 400, {
+          erro: "jid invalido. Use algo como 5511987654321@s.whatsapp.net.",
+        });
+        return;
+      }
+
       enviarParaCaixaDeRespostas({
         id: idPedido,
         telefone,
         texto,
+        ...(jid ? { jid } : {}),
         origem: "resposta_manual",
       });
 
@@ -1702,7 +2526,10 @@ async function encerrarSupervisor(origem) {
 
   if (botEstaVivo()) {
     log("desligando o bot antes de sair...");
-    await desligarBot(`supervisor:${origem}`);
+    // manterIntencao: o supervisor saindo nao e a Luana desligando a escuta. Se
+    // isso e o Windows reiniciando, a intencao no disco e o unico fio que faz o
+    // sistema voltar do outro lado do reinicio.
+    await desligarBot(`supervisor:${origem}`, { manterIntencao: true });
   }
 
   servidor.close(() => process.exit(0));
