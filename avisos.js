@@ -199,6 +199,48 @@ function devolverPresos() {
   } catch {}
 }
 
+// Le um aviso do disco, seja qual for a mao que escreveu.
+//
+// Duas armadilhas, as duas encontradas em 10/09/2026:
+//
+//  - BOM. O vigia-supervisor.ps1 grava com Set-Content -Encoding utf8, e o
+//    PowerShell 5.1 poe um BOM na frente. JSON.parse estoura com ele, entao o
+//    aviso era descartado em silencio pelo catch e nunca saia.
+//  - Outro formato. O .ps1 grava o corpo do ntfy cru (title/message/priority),
+//    e nao o formato daqui (titulo/texto/prioridade). Sem traduzir, o aviso
+//    seria publicado com titulo e texto vazios: notificacao muda no celular,
+//    que e pior do que nenhuma.
+function lerAviso(caminho) {
+  let bruto;
+  try {
+    bruto = fs.readFileSync(caminho, "utf8").replace(/^﻿/, "");
+  } catch {
+    return null;
+  }
+
+  let dados;
+  try {
+    dados = JSON.parse(bruto);
+  } catch {
+    return null;
+  }
+
+  if (!dados || typeof dados !== "object") return null;
+
+  // Formato de casa passa direto; o do .ps1 e traduzido aqui.
+  const titulo = dados.titulo || dados.title || null;
+  const texto = dados.texto || dados.message || null;
+
+  if (!titulo && !texto) return null;
+
+  return {
+    ...dados,
+    titulo,
+    texto,
+    prioridade: dados.prioridade || dados.priority || 3,
+  };
+}
+
 // Drena a fila. Roda no supervisor, de minuto em minuto. Devolve quantos sairam.
 async function drenar() {
   garantirPasta(PASTA_AVISOS);
@@ -210,12 +252,8 @@ async function drenar() {
   for (const nome of listarPendentes()) {
     const caminho = path.join(PASTA_AVISOS, nome);
 
-    let aviso;
-    try {
-      aviso = JSON.parse(fs.readFileSync(caminho, "utf8"));
-    } catch {
-      continue;
-    }
+    const aviso = lerAviso(caminho);
+    if (!aviso) continue;
 
     const desdeUltima =
       Date.now() - Date.parse(aviso.ultimaTentativaEm || aviso.criadoEm);

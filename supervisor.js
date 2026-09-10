@@ -13,13 +13,21 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
-const filaDeAvisos = require("./avisos");
 const { spawn } = require("child_process");
 
 // Carregar o .env pelo caminho do arquivo, e nao pela pasta atual: iniciado
 // de outro diretorio (atalho, agendador), o .env nao seria encontrado e o
 // erro apontaria para o problema errado ("token nao definido").
 require("dotenv").config({ path: path.join(__dirname, ".env") });
+
+// Lido DEPOIS do .env, de proposito. O avisos.js decide a pasta da fila na hora
+// em que e lido, e nao na hora de usar. Lido antes, ele nao enxergava
+// PASTA_SUGESTOES e caia no endereco reserva (AppData/ReceitechBot/avisos),
+// enquanto o bot, que carrega o .env antes, gravava em dados/avisos. Eram duas
+// filas: o supervisor esvaziava uma e o bot enchia a outra, entao aviso do bot
+// que falhava na primeira tentativa nunca era tentado de novo. Achado em
+// 10/09/2026, com 78 avisos parados na pasta errada, alguns de 27/08.
+const filaDeAvisos = require("./avisos");
 
 // Config numerica com validacao: "60min" viraria NaN, e setTimeout(NaN)
 // dispara na hora; listen(NaN) abriria uma porta aleatoria e o atalho do
@@ -1850,15 +1858,45 @@ function aprovarSugestao(id, textoAlternativo) {
   return { ok: true, mensagem: `Resposta aprovada. ${aviso}` };
 }
 
-function descartarSugestao(id) {
-  const arquivo = path.join(PASTA_SUGESTOES, `${String(id).replace(/[^\w.-]/g, "")}.json`);
+// Fecha uma pendencia ou uma sugestao de regra SEM responder nada.
+//
+// Ate 20/08/2026 esta funcao so sabia do formato antigo (<id>.json, a sugestao
+// de regra). As pendencias, que sao o que chega hoje, moram em
+// "pendencia-<id>.json", entao NAO HAVIA COMO FECHAR NENHUMA: o comando sempre
+// respondia "nao encontrei". Descoberto quando uma conta comercial respondeu a
+// campanha com o atendimento automatico dela e as duas mensagens ficaram
+// cobrando decisao a cada 30 minutos, sem jeito de tirar da frente.
+//
+// Pendencia nao e apagada, e MARCADA: some do painel e para de cobrar, mas o
+// registro de que chegou e de que voce decidiu nao responder continua ali.
+function descartarSugestao(id, motivo) {
+  const limpo = String(id).replace(/[^\w.-]/g, "");
+  const pendencia = path.join(PASTA_SUGESTOES, `pendencia-${limpo}.json`);
+  const sugestao = path.join(PASTA_SUGESTOES, `${limpo}.json`);
 
-  if (!fs.existsSync(arquivo)) {
-    return { ok: false, mensagem: "Nao encontrei essa sugestao." };
+  if (fs.existsSync(pendencia)) {
+    try {
+      const dados = JSON.parse(fs.readFileSync(pendencia, "utf8"));
+      dados.status = "descartada";
+      dados.descartadaEm = agora();
+      dados.motivoDescarte = motivo || "fechada sem resposta";
+      // Escreve em temporario e renomeia: o bot le esta pasta o tempo todo, e
+      // um arquivo pela metade viraria pendencia ilegivel.
+      const temporario = `${pendencia}.tmp`;
+      fs.writeFileSync(temporario, JSON.stringify(dados, null, 2), "utf8");
+      fs.renameSync(temporario, pendencia);
+      return { ok: true, mensagem: "Pendencia fechada. Nada foi enviado." };
+    } catch (erro) {
+      return { ok: false, mensagem: `Falha ao fechar: ${erro?.message || erro}` };
+    }
+  }
+
+  if (!fs.existsSync(sugestao)) {
+    return { ok: false, mensagem: "Nao encontrei essa pendencia." };
   }
 
   try {
-    fs.unlinkSync(arquivo);
+    fs.unlinkSync(sugestao);
     return { ok: true, mensagem: "Sugestao descartada. Nada foi enviado." };
   } catch (erro) {
     return { ok: false, mensagem: `Falha ao descartar: ${erro?.message || erro}` };
@@ -2378,7 +2416,7 @@ const servidor = http.createServer(async (req, res) => {
         return;
       }
 
-      const r = descartarSugestao(id);
+      const r = descartarSugestao(id, corpo?.motivo);
       responder(res, r.ok ? 200 : 404, r);
       return;
     }
@@ -2393,8 +2431,28 @@ const servidor = http.createServer(async (req, res) => {
       const telefone = String(corpo.telefone || "").trim();
       const texto = String(corpo.texto || "").trim();
 
-      if (!telefone || !texto) {
-        responder(res, 400, { erro: "informe telefone e texto" });
+      // Reagir e um pedido do mesmo tipo: chega na mesma caixa e passa pelas
+      // mesmas travas (opt-out, pausa, janela de envio). O que muda e que nao
+      // tem texto, e sim um emoji e o id da mensagem que vai receber a reacao.
+      const emoji = String(corpo.emoji || "").trim();
+      const mensagemId = String(corpo.mensagemId || "").trim();
+
+      if (emoji && !mensagemId) {
+        responder(res, 400, {
+          erro: "para reagir, informe tambem o mensagemId (sai no /sugestoes)",
+        });
+        return;
+      }
+
+      // Emoji de verdade e curto. O limite existe para o campo nao virar porta
+      // de entrada de texto por outro caminho, sem passar pelas travas do texto.
+      if (emoji && Array.from(emoji).length > 4) {
+        responder(res, 400, { erro: "emoji longo demais" });
+        return;
+      }
+
+      if (!telefone || (!texto && !emoji)) {
+        responder(res, 400, { erro: "informe telefone e texto (ou emoji)" });
         return;
       }
 
@@ -2418,7 +2476,7 @@ const servidor = http.createServer(async (req, res) => {
         corpo.id ||
         `manual-${require("crypto")
           .createHash("sha256")
-          .update(`${telefone}|${texto}`)
+          .update(`${telefone}|${texto}|${emoji}|${mensagemId}`)
           .digest("hex")
           .slice(0, 24)}`;
 
@@ -2439,15 +2497,16 @@ const servidor = http.createServer(async (req, res) => {
         id: idPedido,
         telefone,
         texto,
+        ...(emoji ? { emoji, mensagemId } : {}),
         ...(jid ? { jid } : {}),
-        origem: "resposta_manual",
+        origem: emoji ? "reacao_manual" : "resposta_manual",
       });
 
       responder(res, 200, {
         ok: true,
         mensagem: botEstaVivo()
-          ? "Resposta na fila. O bot vai enviar em instantes."
-          : "Resposta guardada. O bot vai enviar assim que voce ligar.",
+          ? `${emoji ? "Reacao" : "Resposta"} na fila. O bot vai enviar em instantes.`
+          : `${emoji ? "Reacao" : "Resposta"} guardada. O bot envia assim que voce ligar.`,
       });
       return;
     }
