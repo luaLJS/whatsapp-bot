@@ -472,7 +472,15 @@ const SERVER_ACK_STATUS = WAMessageStatus?.SERVER_ACK ?? 2;
 // Status 0 e recusa do servidor. Antes ninguem olhava para ele: caia no mesmo
 // balde do "nao vi ACK a tempo" e a mensagem acabava anotada como enviada.
 const ERROR_ACK_STATUS = WAMessageStatus?.ERROR ?? 0;
-const SEND_ACK_TIMEOUT_MS = 5000;
+// 20s, nao 5s. Medido em 20/08/2026: em 115 envios seguidos a confirmacao
+// NUNCA chegou dentro de 5 segundos. Este bot se anuncia como aparelho ausente
+// de proposito (markOnlineOnConnect: false, para o celular dela continuar
+// apitando), e essa e uma das duas hipoteses para a demora. A outra era a
+// comparacao exigente demais, corrigida em chaveMensagemIgual.
+//
+// O custo de esperar mais e baixo: a campanha ja pausa cerca de 60s entre
+// envios, entao 20s cabem dentro do intervalo que existe de qualquer jeito.
+const SEND_ACK_TIMEOUT_MS = 20000;
 
 // Motivo gravado junto do 'sent' quando o WhatsApp nao confirmou dentro do
 // prazo. Continua 'sent' de proposito: reenviar duplicaria a mensagem, e
@@ -809,13 +817,54 @@ function lerPendencias() {
 // Fecha as pendencias de um contato. Chamado quando a resposta sai por aqui e
 // tambem quando ela responde pelo celular, por fora do sistema: cobrar resposta
 // que ja foi dada seria pior do que nao cobrar.
+// Esse contato ja passou pelo sistema alguma vez? Serve para decidir se a
+// mensagem que ELA manda pelo celular deve ser guardada.
+//
+// A regra e conservadora de proposito: so guarda conversa de quem ja tem
+// pendencia, ou seja, de quem ja escreveu para o numero do negocio. O WhatsApp
+// dela e o mesmo da vida pessoal, e gravar tudo que sai dali colocaria conversa
+// de familia dentro do banco do projeto. Decidido assim em 31/08/2026.
+function contatoConhecidoDoSistema(telefone) {
+  const alvo = new Set(variantesDoTelefone(telefone));
+  if (!alvo.size) return false;
+
+  for (const p of lerPendencias()) {
+    if (variantesDoTelefone(p.telefone).some((v) => alvo.has(v))) return true;
+  }
+
+  return false;
+}
+
+async function registrarMensagemQueVoceMandou(db, msg, phone, texto) {
+  await executarSql(
+    db,
+    `
+      INSERT OR REPLACE INTO outgoing_messages
+        (message_key, jid, phone, message_text, sent_at)
+      VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+    `,
+    msg.key.id,
+    msg.key.remoteJid,
+    phone,
+    texto,
+  );
+}
+
 function fecharPendenciasDoContato(telefone, motivo) {
   if (!telefone) return 0;
+
+  // Compara por VARIANTES do numero, nunca por igualdade de texto. O mesmo
+  // telefone chega com e sem o nono digito dependendo de onde veio, e a
+  // comparacao exata falhava em silencio: a pendencia continuava aberta
+  // cobrando uma resposta que ja tinha sido dada. Aconteceu em 28/08/2026.
+  const alvo = new Set(variantesDoTelefone(telefone));
+  if (!alvo.size) return 0;
 
   let fechadas = 0;
 
   for (const p of lerPendencias()) {
-    if (p.telefone !== telefone || p.status !== "aberta") continue;
+    if (p.status !== "aberta") continue;
+    if (!variantesDoTelefone(p.telefone).some((v) => alvo.has(v))) continue;
 
     p.status = "respondida";
     p.fechadaEm = new Date().toISOString();
@@ -991,6 +1040,94 @@ async function processarRespostasAprovadas(sock, feedbackDb) {
   }
 }
 
+// Reagir a uma mensagem com emoji, em vez de responder com texto.
+//
+// Existe porque nem toda mensagem pede resposta. Um "Ok" ou um "obrigada"
+// respondido com texto continua uma conversa que ja acabou, e deixado em aberto
+// fica cobrando decisao dela de 30 em 30 minutos ate as 21h.
+//
+// **O emoji vem no pedido, sempre.** Nao existe emoji padrao aqui de proposito:
+// quem escolhe e ela, uma vez a cada mensagem.
+async function reagirAMensagem(sock, feedbackDb, pedido, arquivo, caminho) {
+  const telefone = normalizarNumero(pedido?.telefone || pedido?.phone);
+  const emoji = String(pedido?.emoji || "").trim();
+  const mensagemId = String(pedido?.mensagemId || "").trim();
+  const jid = String(pedido?.jid || "").trim();
+
+  const invalido = (motivo) => {
+    console.log(`[reacao] ${arquivo}: ${motivo}`);
+    try {
+      fs.renameSync(caminho, `${caminho}.invalido`);
+    } catch {}
+    avisarCelular("Nao consegui reagir", `${motivo} Nada foi enviado.`, {
+      prioridade: 4,
+      tags: "warning",
+    });
+  };
+
+  if (!telefone) return invalido("O numero estava invalido.");
+  if (!jid) return invalido("Faltou o endereco da conversa.");
+  // Sem o id da mensagem original nao ha no que reagir. Mensagens recebidas
+  // antes de 22/08/2026 nao tem esse id guardado na pendencia.
+  if (!mensagemId) return invalido("Faltou o id da mensagem original.");
+
+  if (await contatoEmOptOut(feedbackDb, telefone)) {
+    console.log(`[reacao] ${telefone} esta em opt-out; nada foi enviado.`);
+    try {
+      fs.renameSync(caminho, `${caminho}.optout`);
+    } catch {}
+    avisarCelular(
+      "Nao reagi a essa mensagem",
+      `${telefone} pediu para parar de receber mensagens.`,
+      { prioridade: 4, tags: "no_entry" },
+    );
+    return;
+  }
+
+  // Reacao tambem e coisa que chega no celular da pessoa: vale a mesma pausa e
+  // a mesma janela de envio do resto. O arquivo NAO e apagado, entao o pedido
+  // sai sozinho quando a janela abrir ou quando voce sair do WhatsApp.
+  if (enviosPausados()) {
+    console.log(`[reacao] envios pausados; ${arquivo} espera voce sair do WhatsApp.`);
+    return;
+  }
+
+  if (!dentroDaJanelaDeEnvio()) {
+    console.log(`[reacao] fora da janela de envio; ${arquivo} espera a proxima.`);
+    return;
+  }
+
+  try {
+    await executarComEnvioExclusivo(async () => {
+      await sockAtivo(sock).sendMessage(jid, {
+        react: {
+          text: emoji,
+          key: { remoteJid: jid, id: mensagemId, fromMe: false },
+        },
+      });
+    });
+  } catch (erro) {
+    // Falha aqui costuma ser conexao. O arquivo fica onde esta e tentamos de
+    // novo no proximo ciclo, em vez de perder o pedido dela.
+    console.log(`[reacao] falhou para ${telefone}: ${erro?.message || erro}`);
+    return;
+  }
+
+  try {
+    fs.unlinkSync(caminho);
+  } catch {}
+
+  registrarEnvioNaCadencia();
+  fecharPendenciasDoContato(telefone, `reagi com ${emoji}`);
+  console.log(`[reacao] reagi com ${emoji} para ${telefone}`);
+
+  avisarCelular(
+    `Reagi com ${emoji}`,
+    `Na mensagem de ${telefone}. Foi so a reacao, nenhum texto foi enviado.`,
+    { tags: "white_check_mark" },
+  );
+}
+
 async function lerCaixaDeRespostas(sock, feedbackDb) {
 
   let arquivos;
@@ -1045,6 +1182,13 @@ async function lerCaixaDeRespostas(sock, feedbackDb) {
 
       const telefone = normalizarNumero(pedido?.telefone || pedido?.phone);
       const texto = String(pedido?.texto || pedido?.message_text || "").trim();
+
+      // Pedido de REAGIR, nao de responder. Sai por um caminho proprio porque
+      // nao tem texto, nao entra na fila de respostas e nao simula digitacao.
+      if (String(pedido?.emoji || "").trim()) {
+        await reagirAMensagem(sock, feedbackDb, pedido, arquivo, caminho);
+        continue;
+      }
 
       if (!telefone || !texto) {
         console.log(`[troca] ${arquivo} sem telefone valido ou sem texto.`);
@@ -1511,6 +1655,19 @@ async function inicializarFeedbackDB(db) {
         normalized_text VARCHAR,
         rule_id VARCHAR,
         received_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `,
+  );
+
+  await executarSql(
+    db,
+    `
+      CREATE TABLE IF NOT EXISTS outgoing_messages (
+        message_key VARCHAR PRIMARY KEY,
+        jid VARCHAR,
+        phone VARCHAR,
+        message_text VARCHAR,
+        sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `,
   );
@@ -2339,14 +2496,17 @@ async function simularDigitacao(sock, jid, texto, perfil) {
   }
 }
 
+// Casa a confirmacao com o envio SO pelo id da mensagem.
+//
+// Antes conferia tambem o endereco e o fromMe. O id e gerado por nos
+// (generateMessageIDV2) e e unico, entao exigir o resto nao acrescentava
+// seguranca nenhuma e tirava muita: neste sistema o endereco volta em outra
+// forma (sem o nono digito, ou como "@lid"), e a confirmacao nunca casava.
+//
+// O estrago era invisivel: 115 envios seguidos sem uma unica confirmacao, todos
+// anotados como sucesso, ate 20/08/2026.
 function chaveMensagemIgual(a, b) {
-  return (
-    a?.id &&
-    b?.id &&
-    a.id === b.id &&
-    a.remoteJid === b.remoteJid &&
-    a.fromMe === b.fromMe
-  );
+  return Boolean(a?.id && b?.id && a.id === b.id);
 }
 
 function criarMonitorAckMensagem(sock, key, timeoutMs = SEND_ACK_TIMEOUT_MS) {
@@ -2374,11 +2534,19 @@ function criarMonitorAckMensagem(sock, key, timeoutMs = SEND_ACK_TIMEOUT_MS) {
 
     onUpdate = (updates) => {
       for (const item of updates || []) {
+        const statusRecebido = item.update?.status;
+
         if (!chaveMensagemIgual(item.key, key)) {
+          // Deixa rastro do que NAO casou. Ate 20/08/2026 nao havia como saber
+          // por que a confirmacao nunca chegava, justamente porque o que nao
+          // casava sumia sem deixar nada no log.
+          console.log(
+            `[ack] chegou update que nao e o meu: id=${item.key?.id} jid=${item.key?.remoteJid} fromMe=${item.key?.fromMe} status=${statusRecebido} (eu espero id=${key.id})`,
+          );
           continue;
         }
 
-        const status = item.update?.status;
+        const status = statusRecebido;
         console.log(`ACK da mensagem ${key.id}: status ${status}`);
 
         // Recusa explicita do servidor. Nao e demora, e "nao aceitei": tem
@@ -2731,10 +2899,50 @@ async function lidarComMensagemRecebida(sock, feedbackDb, msg, tipoUpsert) {
   if (msg.key.fromMe) {
     try {
       if (ehConversaIndividual(msg.key.remoteJid)) {
-        const numero = normalizarNumero(String(msg.key.remoteJid).split("@")[0]);
-        if (numero) fecharPendenciasDoContato(numero, "respondida por fora");
+        // Usa o MESMO resolvedor das mensagens que chegam. O caminho anterior
+        // arrancava os digitos do jid na marra, e isso quebra em dois casos
+        // reais: jid no formato "@lid", onde os digitos sao um id interno e
+        // nao o telefone, e jid com o aparelho junto ("...:12@s.whatsapp.net").
+        const { telefone } = await telefoneDeQuemMandou(sock, msg);
+
+        const fechadas = telefone
+          ? fecharPendenciasDoContato(telefone, "respondida por fora")
+          : 0;
+
+        // Guarda o TEXTO da mensagem que voce mandou pelo celular. Sem isto o
+        // historico ficava pela metade: mostrava campanha e resposta aprovada
+        // aqui, e nao mostrava o que voce falou pelo aparelho. Em 28/08/2026
+        // isso me fez escrever para uma cliente sem saber que voce ja tinha
+        // respondido a mesma coisa por audio.
+        //
+        // So para contato conhecido do sistema: o WhatsApp e o mesmo da vida
+        // pessoal dela.
+        if (telefone && contatoConhecidoDoSistema(telefone)) {
+          let texto = extrairTextoMensagem(msg);
+
+          if (!texto) {
+            const { etiqueta } = descreverMensagemSemTexto(msg);
+            texto = etiqueta;
+          }
+
+          try {
+            await registrarMensagemQueVoceMandou(feedbackDb, msg, telefone, texto);
+          } catch (erro) {
+            console.log(
+              `[por fora] nao consegui guardar o texto: ${erro?.message || erro}`,
+            );
+          }
+        }
+
+        // Este ramo era mudo. Quando falhava, falhava sem deixar nada, e a
+        // unica pista era a pendencia continuar aberta.
+        console.log(
+          `[por fora] voce respondeu ${telefone || msg.key.remoteJid}; ${fechadas} pendencia(s) fechada(s)`,
+        );
       }
-    } catch {}
+    } catch (erro) {
+      console.log(`[por fora] falhei ao fechar a pendencia: ${erro?.message || erro}`);
+    }
     return;
   }
 
@@ -2850,7 +3058,48 @@ async function lidarComMensagemRecebida(sock, feedbackDb, msg, tipoUpsert) {
   // ("[audio]") nao e o que a pessoa disse, e casar regra em cima dela seria
   // responder a uma mensagem que ninguem leu.
   if (semTexto) {
-    console.log(`[recebida] ${quemMandou} mandou ${text}; precisa de voce`);
+    // Ate 28/08/2026 aqui havia so o log e um `return`. O texto dizia "precisa
+    // de voce", mas a PENDENCIA, que e o que faz a mensagem aparecer no painel
+    // e contar no lembrete de 30 em 30 minutos, nascia mais abaixo e nunca era
+    // criada. Resultado: quem mandava audio sumia da tela dela. Ficava no banco
+    // e no aviso do celular, e em lugar nenhum que dissesse "isto ainda espera
+    // voce". Descoberto quando uma cliente mandou tres audios seguidos e o
+    // painel continuou dizendo que nao havia nada esperando.
+    //
+    // Reacao da cliente ("[reagiu com <emoji>]") NAO vira pendencia. Pendencia e
+    // para o que espera decisao sua, e nao existe decisao a tomar num coracao.
+    // Ela continua registrada no banco e continua avisando no seu celular.
+    //
+    // Isto e conserto de um erro meu: em 31/08 eu fiz toda mensagem sem texto
+    // virar pendencia, para o audio parar de sumir, e reacao entrou junto sem
+    // querer. No dia seguinte uma cliente reagiu com coracao e o painel passou
+    // a cobrar resposta por isso.
+    if (desembrulharMensagem(msg?.message)?.reactionMessage) {
+      console.log(
+        `[recebida] ${quemMandou} ${text}; registrado, mas nao vira pendencia (reacao nao pede resposta)`,
+      );
+      return;
+    }
+
+    // A pendencia nasce SEM rascunho de proposito: a etiqueta ("[audio]") nao e
+    // o que a pessoa disse, e escrever rascunho em cima dela seria chute.
+    registrarPendencia({
+      id: `${Date.now()}-${randomUUID().slice(0, 8)}`,
+      status: "aberta",
+      tipo: "midia",
+      nome: msg.pushName || null,
+      telefone: phone,
+      jid,
+      recebido: text,
+      mensagemId: msg.key?.id || null,
+      quando: new Date().toISOString(),
+      contexto: null,
+      rascunho: null,
+    });
+
+    console.log(
+      `[recebida] ${quemMandou} mandou ${text}; pendencia criada, precisa de voce ouvir`,
+    );
     return;
   }
 
@@ -2931,6 +3180,10 @@ async function lidarComMensagemRecebida(sock, feedbackDb, msg, tipoUpsert) {
       telefone: phone,
       jid,
       recebido: text,
+      // O id da mensagem original. Sem ele nao da para REAGIR depois: a reacao
+      // precisa apontar para a mensagem exata, e ate 22/08/2026 esse id so ia
+      // para o banco, que fica trancado enquanto o bot roda.
+      mensagemId: msg.key?.id || null,
       quando: new Date().toISOString(),
       contexto: null,
       rascunho: null,
@@ -4003,6 +4256,7 @@ async function enriquecerPendencias(dw, feedbackDb) {
       );
 
       contexto.historicoEnviado = enviadas.map((e) => ({
+        origem: "campanha",
         campanha: e.campaign_id,
         quando: e.sent_at ? String(e.sent_at).slice(0, 16) : null,
         texto: e.texto,
@@ -4016,6 +4270,69 @@ async function enriquecerPendencias(dw, feedbackDb) {
       }
     } catch (erro) {
       console.log(`[pendencia] nao consegui ler o historico de envio: ${erro?.message || erro}`);
+    }
+
+    // As respostas que ELA aprovou saem por outro caminho (auto_reply_queue, no
+    // banco do bot) e ficavam de fora daqui: o historico mostrava so as
+    // campanhas automaticas.
+    //
+    // O estrago era eu escrever para a cliente como se a conversa nunca tivesse
+    // acontecido. Em 28/08/2026 uma cliente perguntou duas vezes se o app era
+    // gratuito; a resposta ja tinha sido dada no dia anterior, e o contexto nao
+    // sabia disso.
+    try {
+      const respostasNossas = await consultarSql(
+        feedbackDb,
+        `SELECT message_text, sent_at, rule_id
+         FROM auto_reply_queue
+         WHERE status = 'sent'
+           AND right(regexp_replace(phone, '[^0-9]', '', 'g'), 8) = ?
+         ORDER BY sent_at DESC LIMIT 5`,
+        String(telefone).replace(/\D/g, "").slice(-8),
+      );
+
+      for (const r of respostasNossas) {
+        contexto.historicoEnviado.push({
+          origem: "resposta sua",
+          campanha: r.rule_id || null,
+          quando: r.sent_at ? String(r.sent_at).slice(0, 16) : null,
+          texto: String(r.message_text || "")
+            .replace(/\s+/g, " ")
+            .slice(0, 400),
+        });
+      }
+
+      // E o que ela mandou pelo proprio celular, que nao passa por fila
+      // nenhuma. Sem esta parte o historico continua achando que a conversa
+      // parou onde a ultima resposta aprovada saiu.
+      const doCelular = await consultarSql(
+        feedbackDb,
+        `SELECT message_text, sent_at
+         FROM outgoing_messages
+         WHERE right(regexp_replace(phone, '[^0-9]', '', 'g'), 8) = ?
+         ORDER BY sent_at DESC LIMIT 5`,
+        String(telefone).replace(/\D/g, "").slice(-8),
+      );
+
+      for (const m of doCelular) {
+        contexto.historicoEnviado.push({
+          origem: "voce pelo celular",
+          campanha: null,
+          quando: m.sent_at ? String(m.sent_at).slice(0, 16) : null,
+          texto: String(m.message_text || "").replace(/\s+/g, " ").slice(0, 400),
+        });
+      }
+
+      // Do mais novo para o mais antigo, misturando campanha e resposta: o que
+      // importa para escrever e a ORDEM da conversa, nao de que tabela veio.
+      contexto.historicoEnviado.sort((a, b) =>
+        String(b.quando || "").localeCompare(String(a.quando || "")),
+      );
+      contexto.historicoEnviado = contexto.historicoEnviado.slice(0, 6);
+    } catch (erro) {
+      console.log(
+        `[pendencia] nao consegui ler as respostas aprovadas: ${erro?.message || erro}`,
+      );
     }
 
     // O que ela escreveu antes, para a resposta continuar a conversa.
