@@ -3639,13 +3639,22 @@ function avisarResumoDaRodada(r) {
   // Rodada que nao mexeu em nada nao vira aviso. Encher o celular dela de
   // "0 enviadas" a cada ciclo faria o aviso perder o valor justamente quando
   // ele importa.
-  if (
-    !r.enviadas &&
-    !r.semConfirmacao &&
-    !r.falhas.length &&
-    !r.adiadasPorPendencia &&
-    !r.tetoAtingido
-  ) {
+  //
+  // ADIAR NAO ENTRA NESTA CONTA, desde 19/09/2026. Adiar por pendencia nao e um
+  // acontecimento, e um ESTADO PARADO: enquanto a pendencia existir, toda
+  // rodada vai adiar a mesma mensagem e avisar de novo, sem nada de novo para
+  // dizer. Em 19/09 a Hele Doceria, uma conta comercial com atendimento
+  // automatico, respondeu a campanha sozinha; a pendencia ficou aberta e o
+  // celular dela recebeu 73 avisos em 6 horas, um a cada 5 minutos, todos
+  // iguais. E a pendencia em si ela ja e cobrada de 30 em 30 minutos pelo
+  // supervisor, entao o aviso daqui nem informacao nova trazia.
+  //
+  // A linha do adiamento continua aparecendo no resumo; ela so deixou de ser
+  // motivo para existir um resumo.
+  const houveAcontecimento =
+    r.enviadas || r.semConfirmacao || r.falhas.length || r.tetoAtingido;
+
+  if (!houveAcontecimento) {
     return;
   }
 
