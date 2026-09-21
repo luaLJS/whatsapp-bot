@@ -1985,6 +1985,11 @@ const TIPOS_TECNICOS = [
   "keepInChatMessage",
 ];
 
+// Etiqueta da mensagem que chegou sem conteudo nenhum alcancavel. Virou
+// constante em 21/09/2026 porque agora ela decide comportamento, e nao so
+// texto: uma entrega assim NAO cancela a proxima entrega do mesmo id.
+const MARCA_ILEGIVEL = "[nao consegui ler esta mensagem]";
+
 function descreverMensagemSemTexto(msg) {
   const conteudo = desembrulharMensagem(msg?.message);
 
@@ -1999,7 +2004,7 @@ function descreverMensagemSemTexto(msg) {
 
   // Sem conteudo alcancavel: quase sempre mensagem que nao decifrou. E o caso
   // mais importante de avisar, porque a pessoa acha que falou com a gente.
-  if (!chaves.length) return { etiqueta: "[nao consegui ler esta mensagem]", tecnico: false };
+  if (!chaves.length) return { etiqueta: MARCA_ILEGIVEL, tecnico: false };
 
   return { etiqueta: `[${chaves[0]}]`, tecnico: false };
 }
@@ -2007,37 +2012,104 @@ function descreverMensagemSemTexto(msg) {
 // Memoria curta dos ids ja tratados nesta subida. O banco cobre o caso entre
 // reinicios; este Set evita ir ao disco no caminho quente da mensagem.
 const idsDeMensagemJaVistos = new Set();
+// Ids cuja UNICA entrega ate agora veio ilegivel. Ficam de fora do "ja vista"
+// para que o reenvio decifrado passe. Ver comoFoiVista.
+const idsVistosIlegiveis = new Set();
 const LIMITE_IDS_EM_MEMORIA = 500;
 
-function marcarComoVista(messageKey) {
+function marcarComoVista(messageKey, ilegivel = false) {
   if (!messageKey) return;
 
   idsDeMensagemJaVistos.add(messageKey);
+
+  if (ilegivel) idsVistosIlegiveis.add(messageKey);
+  else idsVistosIlegiveis.delete(messageKey);
 
   if (idsDeMensagemJaVistos.size > LIMITE_IDS_EM_MEMORIA) {
     // Set em JS preserva ordem de insercao: o primeiro e o mais antigo.
     const maisAntigo = idsDeMensagemJaVistos.values().next().value;
     idsDeMensagemJaVistos.delete(maisAntigo);
+    idsVistosIlegiveis.delete(maisAntigo);
   }
 }
 
-async function mensagemJaVista(db, messageKey) {
-  if (!messageKey) return false;
-  if (idsDeMensagemJaVistos.has(messageKey)) return true;
+// Devolve "nao", "ilegivel" ou "sim".
+//
+// A diferenca entre "ilegivel" e "sim" existe desde 21/09/2026, e ela conserta
+// uma mensagem de cliente que se perdeu de verdade.
+//
+// O WhatsApp entrega a mesma mensagem duas vezes quando a primeira nao decifra:
+// vem um envelope vazio e, segundos depois, o mesmo id com o conteudo. Antes o
+// bot marcava o id como visto ANTES de tentar ler, entao a entrega vazia
+// envenenava o id e o reenvio bom caia no "ja vista antes". Aconteceu com a
+// Valeria em 20/09/2026: o painel ficou com "[nao consegui ler esta mensagem]"
+// e o texto que ela escreveu nunca chegou em ninguem.
+//
+// Agora entrega vazia nao cancela a proxima do mesmo id. Vazia atras de vazia
+// continua sendo ignorada, entao isso nao vira enxurrada.
+async function comoFoiVista(db, messageKey) {
+  if (!messageKey) return "nao";
+
+  if (idsDeMensagemJaVistos.has(messageKey)) {
+    return idsVistosIlegiveis.has(messageKey) ? "ilegivel" : "sim";
+  }
 
   try {
     const linhas = await consultarSql(
       db,
-      "SELECT 1 FROM incoming_messages WHERE message_key = ? LIMIT 1",
+      "SELECT message_text FROM incoming_messages WHERE message_key = ? LIMIT 1",
       messageKey,
     );
-    return linhas.length > 0;
+
+    if (!linhas.length) return "nao";
+
+    return linhas[0]?.message_text === MARCA_ILEGIVEL ? "ilegivel" : "sim";
   } catch (erro) {
     // Falha de leitura nao pode virar descarte: no pior caso a Luana recebe um
     // aviso repetido, o que e MUITO melhor do que perder uma mensagem.
     console.log(`[recebida] nao consegui conferir se ja vi ${messageKey}: ${erro?.message || erro}`);
-    return false;
+    return "nao";
   }
+}
+
+// A regra inteira da repeticao, num lugar so, para poder ser testada sozinha.
+//
+//   visto="sim"                  ja vimos com conteudo. Repeticao, ignora.
+//   visto="ilegivel" + ilegivel  vazia atras de vazia. Repeticao, ignora.
+//   visto="ilegivel" + legivel   E O REENVIO BOM. Passa: e ele que salva a
+//                                mensagem que antes se perdia.
+//   visto="nao"                  primeira vez. Passa.
+function devoIgnorarPorRepeticao(visto, ilegivel) {
+  if (visto === "sim") return true;
+  if (visto === "ilegivel" && ilegivel) return true;
+  return false;
+}
+
+// Fecha a pendencia que ficou com a etiqueta de ilegivel quando o mesmo id
+// chega de novo, agora com conteudo. Sem isso o painel mostraria duas linhas da
+// mesma mensagem, uma delas impossivel de responder.
+function substituirPendenciaIlegivel(mensagemId) {
+  if (!mensagemId) return 0;
+
+  let trocadas = 0;
+
+  for (const p of lerPendencias()) {
+    if (p.status !== "aberta") continue;
+    if (p.mensagemId !== mensagemId) continue;
+    if (p.recebido !== MARCA_ILEGIVEL) continue;
+
+    p.status = "substituida";
+    p.fechadaEm = new Date().toISOString();
+    p.fechadaPor = "a mensagem chegou de novo, agora legivel";
+
+    if (registrarPendencia(p)) trocadas++;
+  }
+
+  if (trocadas > 0) {
+    console.log(`[pendencia] ${trocadas} pendencia(s) ilegivel(is) substituida(s) pelo texto de verdade`);
+  }
+
+  return trocadas;
 }
 
 async function registrarMensagemRecebida(db, msg, phone, text, normalized, ruleId) {
@@ -2968,21 +3040,16 @@ async function lidarComMensagemRecebida(sock, feedbackDb, msg, tipoUpsert) {
     return;
   }
 
-  if (await mensagemJaVista(feedbackDb, msg.key.id)) {
-    console.log(`[recebida] ignorada (ja vista antes): ${msg.key.id}`);
-    return;
-  }
-
-  marcarComoVista(msg.key.id);
-
-  // Serve de prova de vida real: uma conexao que diz "aberta" mas nao entrega
-  // mensagem nenhuma por muito tempo e um sintoma que o vigia pode olhar.
-  ultimaMensagemRecebidaEm = new Date().toISOString();
-
-  // Mensagem sem texto NAO pode mais ser descartada. Ela ganha uma etiqueta
-  // honesta e segue o fluxo inteiro: registro, bloqueio de campanha e aviso.
+  // LER ANTES DE DECIDIR SE JA VIMOS. A ordem importa e ela e o conserto de
+  // 21/09/2026: e a leitura que diz se esta entrega vale mais do que a
+  // anterior. Marcando antes, uma entrega que nao decifrou matava o reenvio
+  // decifrado do mesmo id, e a mensagem da cliente sumia.
+  //
+  // Mensagem sem texto NAO pode ser descartada. Ela ganha uma etiqueta honesta
+  // e segue o fluxo inteiro: registro, bloqueio de campanha e aviso.
   let text = extrairTextoMensagem(msg);
   let semTexto = false;
+  let ilegivel = false;
 
   if (!text) {
     const { etiqueta, tecnico } = descreverMensagemSemTexto(msg);
@@ -2994,7 +3061,28 @@ async function lidarComMensagemRecebida(sock, feedbackDb, msg, tipoUpsert) {
 
     text = etiqueta;
     semTexto = true;
+    ilegivel = etiqueta === MARCA_ILEGIVEL;
   }
+
+  const visto = await comoFoiVista(feedbackDb, msg.key.id);
+
+  if (devoIgnorarPorRepeticao(visto, ilegivel)) {
+    console.log(`[recebida] ignorada (ja vista antes): ${msg.key.id}`);
+    return;
+  }
+
+  if (visto === "ilegivel") {
+    console.log(
+      `[recebida] ${msg.key.id} voltou legivel; a entrega anterior tinha vindo vazia`,
+    );
+    substituirPendenciaIlegivel(msg.key.id);
+  }
+
+  marcarComoVista(msg.key.id, ilegivel);
+
+  // Serve de prova de vida real: uma conexao que diz "aberta" mas nao entrega
+  // mensagem nenhuma por muito tempo e um sintoma que o vigia pode olhar.
+  ultimaMensagemRecebidaEm = new Date().toISOString();
 
   const { telefone: phone, jidParaResposta } = await telefoneDeQuemMandou(sock, msg);
   const jid = jidParaResposta || jidOriginal;
@@ -3175,7 +3263,12 @@ async function lidarComMensagemRecebida(sock, feedbackDb, msg, tipoUpsert) {
     registrarPendencia({
       id: `${Date.now()}-${randomUUID().slice(0, 8)}`,
       status: "aberta",
-      tipo: semTexto ? "midia" : "mensagem",
+      // "ilegivel" e diferente de "midia", e a diferenca custou tempo em
+      // 21/09/2026: a pendencia da Valeria dizia "midia" e a Luana foi olhar a
+      // conversa, onde nao havia midia nenhuma. Nao havia mesmo: era uma
+      // mensagem que nao decifrou. Chamar as duas coisas pelo mesmo nome manda
+      // ela procurar o que nao existe.
+      tipo: ilegivel ? "ilegivel" : semTexto ? "midia" : "mensagem",
       nome: msg.pushName || null,
       telefone: phone,
       jid,
