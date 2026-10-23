@@ -207,6 +207,26 @@ if (Test-Path $FREIO) {
     exit 0
 }
 
+# ---- 0. O vigia do CHAT esta vivo? So avisa: quem religa e a conversa.
+#
+# Vem antes de tudo porque o resto do script sai cedo quando a escuta esta
+# saudavel, e ai esta conferencia nunca rodaria. Protegida por try: um erro aqui
+# vai para o log e nao pode impedir o vigia de cuidar do supervisor e da escuta.
+try {
+    . (Join-Path $PASTA_BOT "vigia-chat.ps1")
+    $intencaoChat = LerJson $INTENCAO
+    $escutaDesligadaDeProposito =
+        $intencaoChat -and
+        ($intencaoChat.PSObject.Properties.Name -contains "ligada") -and
+        (-not [bool]$intencaoChat.ligada)
+    # Escuta desligada de proposito: nao chega mensagem, entao nao ha o que vigiar.
+    if (-not $escutaDesligadaDeProposito) {
+        ConferirVigiaDoChat (Join-Path $PASTA_TROCA "vigia-chat-estado.json") | Out-Null
+    }
+} catch {
+    Anotar "conferencia do vigia do chat falhou: $($_.Exception.Message)"
+}
+
 $memoria = LerMemoria
 $hoje = (Get-Date).ToString("yyyy-MM-dd")
 if ($memoria.dia -ne $hoje) {
