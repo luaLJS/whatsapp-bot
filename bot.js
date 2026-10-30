@@ -2957,6 +2957,113 @@ async function temMaisRespostas(feedbackDb) {
   }
 }
 
+// Reenvio quando quem responde e o atendimento automatico da conta comercial.
+//
+// Decisao da Luana em 30/10/2026: na boas-vindas e no cupom, se a resposta for
+// a mensagem automatica do WhatsApp Business ("agradece seu contato, como
+// podemos ajudar?"), a nossa mensagem fica enterrada embaixo do menu dela.
+// Entao mandamos de novo, LOGO DEPOIS, UMA vez so, sem pedir aval. Se vier
+// outra automatica depois do reenvio, segue o fluxo normal (vira pendencia).
+//
+// A memoria e so da sessao, de proposito: o reenvio vale para a automatica que
+// chega em minutos. Um reinicio no meio apaga a lembranca e a mensagem segue o
+// fluxo normal, que e o lado seguro (nao reenvia).
+const ultimaCampanhaPorTelefone = new Map();
+const JANELA_RESPOSTA_AUTOMATICA_MS = 10 * 60 * 1000;
+
+function campanhaComReenvio(campanhaId) {
+  const id = String(campanhaId || "");
+  return id === "new-user-welcome" || id.startsWith("cupom");
+}
+
+function lembrarCampanhaEnviada(telefone, msg) {
+  if (!campanhaComReenvio(msg?.campaign_id)) return;
+
+  const registro = {
+    campanha: msg.campaign_id,
+    texto: msg.message_text,
+    enviadaEm: Date.now(),
+    reenviada: false,
+  };
+
+  for (const variante of variantesDoTelefone(telefone)) {
+    ultimaCampanhaPorTelefone.set(variante, registro);
+  }
+}
+
+function campanhaRecemEnviada(telefone) {
+  for (const variante of variantesDoTelefone(telefone)) {
+    const registro = ultimaCampanhaPorTelefone.get(variante);
+    if (registro) return registro;
+  }
+  return null;
+}
+
+// Frases de mensagem automatica, ja normalizadas (sem acento e sem pontuacao).
+// Tiradas das automaticas que chegaram de verdade: Hele Doceria, Sublime
+// Pedaco, MALLU CAKES, Luh Fatarelli, Bololandia, Madaru Pudins, Biadeiros,
+// Tentacao Doce, Confeitaria M&M.
+//
+// As FORTES sozinhas bastam. As FRACAS so contam em dupla: "obrigada, em breve
+// eu cadastro" e gente de verdade, e reenviar a boas-vindas para ela seria
+// atropelar a resposta.
+const SINAIS_FORTES_DE_AUTOMATICA = [
+  /\bagradece(mos)? (o |seu |sua |pelo |pela )?(contato|mensagem)/,
+  /\bobrigad[oa] (pelo|por entrar em) contato/,
+  /\b(como|em que) (podemos|posso) (te |lhe )?ajudar/,
+  /\bseja (muito )?bem vind/,
+  /\batendimento humanizado/,
+  /\bentraremos em contato/,
+  /\bdeixe? (seu|o seu|sua) recado/,
+  /\b(responderemos|retornaremos)\b/,
+];
+
+const SINAIS_FRACOS_DE_AUTOMATICA = [
+  /\bem breve\b/,
+  /\bassim que possivel/,
+  /\bmais rapido possivel/,
+  /\baguarde\b/,
+  /\bhorario de atendimento/,
+  /\bagilizar (o |seu )?atendimento/,
+  /\bfaca seu pedido/,
+  /\bcardapio\b/,
+  /\borcamento\b/,
+];
+
+function pareceRespostaAutomatica(normalizado) {
+  const texto = String(normalizado || "");
+  if (SINAIS_FORTES_DE_AUTOMATICA.some((r) => r.test(texto))) return true;
+  return SINAIS_FRACOS_DE_AUTOMATICA.filter((r) => r.test(texto)).length >= 2;
+}
+
+async function reenviarSeForRespostaAutomatica(sock, feedbackDb, msg, phone, jid, text, normalizado, quemMandou) {
+  const campanha = campanhaRecemEnviada(phone);
+  if (!campanha || campanha.reenviada) return false;
+  if (Date.now() - campanha.enviadaEm > JANELA_RESPOSTA_AUTOMATICA_MS) return false;
+  if (!pareceRespostaAutomatica(normalizado)) return false;
+
+  // Marca ANTES de enfileirar: se a conta mandar duas automaticas seguidas
+  // (saudacao e menu), so a primeira reenvia.
+  campanha.reenviada = true;
+
+  await registrarMensagemRecebida(feedbackDb, msg, phone, text, normalizado, "resposta_automatica");
+  await enfileirarRespostaAutomatica(feedbackDb, jid, phone, campanha.texto, "reenvio_apos_automatica");
+
+  console.log(
+    `[reenvio] ${quemMandou} respondeu com mensagem automatica; reenviando ${campanha.campanha} (uma vez).`,
+  );
+
+  avisarCelular(
+    `Reenviei a mensagem para ${quemMandou}`,
+    `A resposta foi o atendimento automatico dela ("${encurtar(text, 80)}"). ` +
+      `Mandei de novo a mensagem de ${campanha.campanha}, uma vez so.`,
+    { tags: "repeat" },
+  );
+
+  await processarRespostasPendentes(sock, feedbackDb);
+  return true;
+}
+
 // Importante: esta funcao NAO pode ser bloqueada durante o encerramento.
 // O Baileys confirma o recebimento para o WhatsApp antes de entregar a
 // mensagem aqui, entao o que for descartado nao volta. Se ignorassemos
@@ -3245,6 +3352,14 @@ async function lidarComMensagemRecebida(sock, feedbackDb, msg, tipoUpsert) {
       await processarRespostasPendentes(sock, feedbackDb);
       return;
     }
+  }
+
+  // Atendimento automatico de conta comercial respondendo a boas-vindas ou ao
+  // cupom: reenvia uma vez e nao vira pendencia (nao ha decisao a tomar).
+  if (
+    await reenviarSeForRespostaAutomatica(sock, feedbackDb, msg, phone, jid, text, normalized, quemMandou)
+  ) {
+    return;
   }
 
   const match = await findMatchingRule(text);
@@ -4058,6 +4173,11 @@ async function processarFilaInterno(sock, dw, feedbackDb) {
           abortadoPorPausa = true;
           return;
         }
+
+        // Lembrado ANTES de mandar, e nao depois: a automatica da conta
+        // comercial chega em 1 a 5 segundos, antes da confirmacao do envio
+        // voltar. Lembrando depois, ela ja tinha passado sem ser reconhecida.
+        lembrarCampanhaEnviada(numeroNormalizado, msg);
 
         resultadoEnvio = await enviarMensagemComConfirmacao(atual, jid, {
           text: msg.message_text,
