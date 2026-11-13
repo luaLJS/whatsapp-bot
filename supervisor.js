@@ -28,6 +28,7 @@ require("dotenv").config({ path: path.join(__dirname, ".env") });
 // que falhava na primeira tentativa nunca era tentado de novo. Achado em
 // 10/09/2026, com 78 avisos parados na pasta errada, alguns de 27/08.
 const filaDeAvisos = require("./avisos");
+const { normalizarNumero } = require("./telefone");
 
 // Config numerica com validacao: "60min" viraria NaN, e setTimeout(NaN)
 // dispara na hora; listen(NaN) abriria uma porta aleatoria e o atalho do
@@ -1763,10 +1764,11 @@ function garantirPasta(dir) {
 }
 
 // Mesma regra do bot: o WhatsApp brasileiro aqui e 55 + DDD + 9 digitos.
+// A mesma regra do bot (telefone.js): numero do Brasil ou de fora, com "+" e
+// codigo do pais. Antes daqui so passava DDD + 9 digitos, e resposta para a
+// Livia, da Argentina, era recusada.
 function numeroValido(telefone) {
-  let digitos = String(telefone || "").replace(/\D/g, "");
-  if (digitos.startsWith("55")) digitos = digitos.slice(2);
-  return digitos.length === 11;
+  return normalizarNumero(telefone) !== null;
 }
 
 function listarSugestoes() {
@@ -2460,7 +2462,7 @@ const servidor = http.createServer(async (req, res) => {
       // mensagem sumiria em silencio do outro lado.
       if (!numeroValido(telefone)) {
         responder(res, 400, {
-          erro: "Numero invalido. Use DDD + 9 digitos, por exemplo 11987654321.",
+          erro: "Numero invalido. Use DDD + 9 digitos (11987654321) ou, de fora do Brasil, + e o codigo do pais (+54 9 11 3088-3350).",
         });
         return;
       }

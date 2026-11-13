@@ -426,6 +426,7 @@ const { randomUUID } = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const filaDeAvisos = require("./avisos");
+const { normalizarNumero, completarNonoDigitoBrasil } = require("./telefone");
 
 const AUTH_DIR = "auth";
 const RECONNECT_DELAY_MS = 2000;
@@ -1869,17 +1870,7 @@ async function telefoneDeQuemMandou(sock, msg) {
 //
 // So mexemos em CELULAR: 8 digitos comecando entre 6 e 9. Telefone fixo
 // comeca entre 2 e 5 e nao leva o 9, entao fica como esta.
-function completarNonoDigitoBrasil(digitos) {
-  if (typeof digitos !== "string") return digitos;
-  if (digitos.length !== 12 || !digitos.startsWith("55")) return digitos;
-
-  const ddd = digitos.slice(2, 4);
-  const local = digitos.slice(4);
-
-  if (!/^[6-9]/.test(local)) return digitos;
-
-  return `55${ddd}9${local}`;
-}
+// completarNonoDigitoBrasil mora em telefone.js (mesma regra no bot e no supervisor).
 
 // As duas formas do mesmo numero, com e sem o 9. Serve para as consultas:
 // registros gravados ANTES desta correcao ficaram sem o 9, e um opt-out
@@ -3541,36 +3532,8 @@ function campanhaRecenteParaTelefone(dw, telefone) {
 // NORMALIZAÇÃO DE TELEFONE
 // ========================
 
-function normalizarNumero(phone) {
-  if (!phone) return null;
-
-  let digits = phone.replace(/\D/g, "");
-
-  // remove 55 se já tiver
-  if (digits.startsWith("55")) {
-    digits = digits.slice(2);
-  }
-
-  // precisa ter DDD + número
-  if (digits.length < 10) return null;
-
-  // força padrão Brasil
-  let numeroFinal = "55" + digits;
-
-  // Conta antiga, registrada antes do 9o digito, chega com 12 (55 + DDD + 8).
-  // Quem entrega assim e o proprio WhatsApp. Antes isso virava null: a mensagem
-  // era marcada "invalid_number", que as views tratam como tentativa final, e a
-  // pessoa saia da campanha PARA SEMPRE por causa de um numero que estava certo.
-  // A funcao so completa celular; fixo continua sendo recusado, como deve ser.
-  if (numeroFinal.length === 12) {
-    numeroFinal = completarNonoDigitoBrasil(numeroFinal);
-  }
-
-  // garante exatamente 13 dígitos
-  if (numeroFinal.length !== 13) return null;
-
-  return numeroFinal;
-}
+// normalizarNumero mora em telefone.js: e la que fica a regra de numero do
+// Brasil e de fora (com "+" e codigo do pais), igual no bot e no supervisor.
 
 // ========================
 // BOT PRINCIPAL
