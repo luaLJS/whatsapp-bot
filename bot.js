@@ -2998,9 +2998,11 @@ function campanhaRecemEnviada(telefone) {
 // As FORTES sozinhas bastam. As FRACAS so contam em dupla: "obrigada, em breve
 // eu cadastro" e gente de verdade, e reenviar a boas-vindas para ela seria
 // atropelar a resposta.
+// "obrigada pelo contato" saiu daqui e foi para as FRACAS em 16/11/2026: a
+// Vitoria respondeu "Obrigada pelo contato, pretendendo configurar as receitas
+// hoje mesmo" e levou a boas-vindas de novo. Gente de verdade tambem fala isso.
 const SINAIS_FORTES_DE_AUTOMATICA = [
   /\bagradece(mos)? (o |seu |sua |pelo |pela )?(contato|mensagem)/,
-  /\bobrigad[oa] (pelo|por entrar em) contato/,
   /\b(como|em que) (podemos|posso) (te |lhe )?ajudar/,
   /\bseja (muito )?bem vind/,
   /\batendimento humanizado/,
@@ -3019,10 +3021,17 @@ const SINAIS_FRACOS_DE_AUTOMATICA = [
   /\bfaca seu pedido/,
   /\bcardapio\b/,
   /\borcamento\b/,
+  /\bobrigad[oa] (pelo|por entrar em) contato/,
 ];
+
+// Quem fala do nosso app e gente: atendimento automatico de confeitaria nao
+// fala em configurar receita, assinatura ou Receitech. Testado nas 649
+// mensagens recebidas ate 16/11/2026: nenhuma automatica de verdade usa isso.
+const SINAIS_DE_GENTE = /\b(receitech|pretend\w*|configur\w*|assinatura|aplicativo)\b/;
 
 function pareceRespostaAutomatica(normalizado) {
   const texto = String(normalizado || "");
+  if (SINAIS_DE_GENTE.test(texto)) return false;
   if (SINAIS_FORTES_DE_AUTOMATICA.some((r) => r.test(texto))) return true;
   return SINAIS_FRACOS_DE_AUTOMATICA.filter((r) => r.test(texto)).length >= 2;
 }
