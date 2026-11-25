@@ -784,7 +784,7 @@ function agendarPerguntaReligar() {
 }
 
 // ============================================================
-// MOTOR (pipeline 2x por dia)
+// MOTOR (pipeline de 2 em 2 horas, 9h as 17h, desde 25/11/2026)
 // ============================================================
 
 const DW_DIR = process.env.DW_PROJECT_DIR || "";
@@ -1195,7 +1195,7 @@ async function conferirModoDegradado() {
 
   await notificar(
     "A escuta esta recebendo, mas nao esta enviando",
-    `Ela continua ligada e registrando tudo que chega. O que parou foi o disparo de campanha, por causa de: ${b.motivo || "motivo nao informado"} (desde ${degradadoDesde}).\n\nNada foi perdido e nada saiu duplicado. A rodada do motor das 09h ou das 15h roda o reconcile com a escuta desligada e normalmente resolve. Se depois disso continuar assim, me chame no chat.`,
+    `Ela continua ligada e registrando tudo que chega. O que parou foi o disparo de campanha, por causa de: ${b.motivo || "motivo nao informado"} (desde ${degradadoDesde}).\n\nNada foi perdido e nada saiu duplicado. A proxima rodada do motor (9h, 11h, 13h, 15h ou 17h) roda o reconcile com a escuta desligada e normalmente resolve. Se depois disso continuar assim, me chame no chat.`,
     { prioridade: primeiraVez ? 4 : 3, tags: "warning" },
   );
 }

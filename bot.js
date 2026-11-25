@@ -10,8 +10,12 @@ const CADENCE_CONFIG = {
   // Definida em 03/08/2026 - antes era ate 22h, tarde demais para o
   // publico. Respostas a quem pediu opt-out sao a unica excecao: essas
   // saem na hora, em qualquer horario.
+  //
+  // Desde 25/11/2026 a janela abre as 9h, por causa das boas-vindas ("se for
+  // muito tarde, sempre a partir das 9"). As OUTRAS campanhas continuam
+  // comecando as 10h: ver CAMPANHAS_A_PARTIR_DAS, mais abaixo.
   sendingWindow: {
-    startHour: 10,
+    startHour: 9,
     endHour: 19,
   },
   normalDelaySeconds: {
@@ -215,36 +219,50 @@ function calcularBackoffErro() {
   );
 }
 
-function estimarTempoRestanteSegundos(restante, enviosComSucesso, perfil) {
-  const delayNormalMedio =
-    (perfil.normalDelaySeconds.min +
-      perfil.normalDelaySeconds.mode +
-      perfil.normalDelaySeconds.max) /
-    3;
-  const delayLongoMedio = media(
-    CADENCE_CONFIG.longPauseSecondsRange[0],
-    CADENCE_CONFIG.longPauseSecondsRange[1],
-  );
-  const frequenciaPausaLonga = media(
-    CADENCE_CONFIG.longPauseAfterMessagesRange[0],
-    CADENCE_CONFIG.longPauseAfterMessagesRange[1],
-  );
-
-  let total = 0;
-
-  for (let i = 1; i <= restante; i++) {
-    const numeroDoEnvio = enviosComSucesso + i;
-    total += delayNormalMedio;
-
-    if (numeroDoEnvio % Math.round(frequenciaPausaLonga) === 0) {
-      total += delayLongoMedio;
-    }
-  }
-
-  return total;
+function estimarTempoRestanteSegundos(restante) {
+  // Desde 25/11/2026 a campanha anda no intervalo sorteado de 3 a 8 min (ver
+  // INTERVALO_CAMPANHA_MINUTOS), e nao mais no delay curto com pausa longa.
+  return restante * media(...INTERVALO_CAMPANHA_MINUTOS) * 60;
 }
 
 require("dotenv").config();
+
+// ========================
+// REGRAS DE ENVIO DE 25/11/2026
+// ========================
+//
+// O WhatsApp derrubou o aparelho conectado em 19/11 (31 envios em 1h30) e em
+// 24/11 (10 envios em 20 min, logo depois de 40 em 2h no dia 23). Intervalo
+// de 1 a 2 minutos, texto igual para todo mundo e rajada logo depois de
+// parear: e o retrato de disparo em massa. O que a Luana decidiu:
+//
+//   - intervalo SORTEADO de 3 a 8 minutos entre uma campanha e outra, contado
+//     a partir do ultimo envio de campanha (sobrevive a reinicio, fica no
+//     ritmo.json). Sem limite por hora: o intervalo ja segura o ritmo;
+//   - boas-vindas so 2 horas depois do cadastro. Se as 2h caem depois das 19h,
+//     sai no dia seguinte a partir das 9h (a janela faz isso sozinha);
+//   - teto diario proprio das boas-vindas (40 por enquanto, vai subir). As
+//     outras campanhas nao entram nessa conta: elas seguem no
+//     TETO_DIARIO_CAMPANHA, como antes;
+//   - 10 versoes do texto das boas-vindas (isso mora no SQL do motor).
+const CAMPANHA_BOAS_VINDAS = "new-user-welcome";
+
+function numeroDoAmbiente(nome, padrao, minimo = 0) {
+  const bruto = Number(process.env[nome]);
+  return Number.isFinite(bruto) && bruto >= minimo ? bruto : padrao;
+}
+
+const BOAS_VINDAS_HORAS_APOS_CADASTRO = numeroDoAmbiente(
+  "BOAS_VINDAS_HORAS_APOS_CADASTRO",
+  2,
+);
+const TETO_DIARIO_BOAS_VINDAS = numeroDoAmbiente("TETO_DIARIO_BOAS_VINDAS", 40, 1);
+const CAMPANHAS_A_PARTIR_DAS = numeroDoAmbiente("CAMPANHAS_A_PARTIR_DAS", 10);
+const INTERVALO_CAMPANHA_MINUTOS = (() => {
+  const min = numeroDoAmbiente("INTERVALO_CAMPANHA_MIN_MINUTOS", 3, 1);
+  const max = numeroDoAmbiente("INTERVALO_CAMPANHA_MAX_MINUTOS", 8, 1);
+  return max >= min ? [min, max] : [min, min];
+})();
 
 const originalConsoleError = console.error;
 const originalConsoleLog = console.log;
@@ -927,6 +945,30 @@ const ARQUIVO_RITMO =
 // depois de alguns dias sem reinicio o teto travaria a campanha para sempre.
 let diaDoRitmo = new Date().toISOString().slice(0, 10);
 
+// Telefones que receberam BOAS-VINDAS hoje. E o que o TETO_DIARIO_BOAS_VINDAS
+// conta. Fica separado de telefonesAtendidosNaSessao porque o teto das outras
+// campanhas (TETO_DIARIO_CAMPANHA) nao pode ser comido pelas boas-vindas.
+const boasVindasDoDia = new Set();
+
+// Quando saiu a ultima mensagem de CAMPANHA, e quanto foi sorteado para a
+// proxima. Fica no ritmo.json: sem isso, um reinicio (o motor reinicia o bot a
+// cada rodada) liberaria a proxima mensagem na hora, encostada na anterior.
+let ultimoEnvioCampanhaEm = 0;
+let intervaloCampanhaSorteadoMs = null;
+
+// O teto so vira aviso no celular na rodada em que ele foi ATINGIDO. Depois
+// disso toda rodada do dia esbarra nele, e avisar de novo a cada volta do
+// ciclo seria o mesmo enxame de avisos da Hele Doceria em 19/09.
+const tetosAvisadosNoDia = new Set();
+
+function contarOutrasCampanhasDoDia() {
+  let total = 0;
+  for (const telefone of telefonesAtendidosNaSessao) {
+    if (!boasVindasDoDia.has(telefone)) total++;
+  }
+  return total;
+}
+
 function garantirDiaAtualDoRitmo() {
   const hoje = new Date().toISOString().slice(0, 10);
   if (hoje === diaDoRitmo) return;
@@ -937,6 +979,8 @@ function garantirDiaAtualDoRitmo() {
 
   diaDoRitmo = hoje;
   telefonesAtendidosNaSessao.clear();
+  boasVindasDoDia.clear();
+  tetosAvisadosNoDia.clear();
   salvarRitmo();
 }
 
@@ -946,6 +990,9 @@ function salvarRitmo() {
       dia: new Date().toISOString().slice(0, 10),
       envios: enviosUltimaHoraSessao,
       telefonesDoDia: Array.from(telefonesAtendidosNaSessao),
+      boasVindasDoDia: Array.from(boasVindasDoDia),
+      ultimoEnvioCampanhaEm,
+      intervaloCampanhaSorteadoMs,
     };
 
     const temporario = `${ARQUIVO_RITMO}.tmp`;
@@ -982,13 +1029,28 @@ function carregarRitmo() {
     for (const telefone of dados.telefonesDoDia || []) {
       telefonesAtendidosNaSessao.add(telefone);
     }
+
+    for (const telefone of dados.boasVindasDoDia || []) {
+      boasVindasDoDia.add(telefone);
+    }
+  }
+
+  // O intervalo vale atravessando o dia e o reinicio: o que importa e o tempo
+  // desde a ultima mensagem, nao a data.
+  const ultimo = Number(dados.ultimoEnvioCampanhaEm);
+  if (Number.isFinite(ultimo) && ultimo > 0 && ultimo <= Date.now()) {
+    ultimoEnvioCampanhaEm = ultimo;
+    const sorteado = Number(dados.intervaloCampanhaSorteadoMs);
+    intervaloCampanhaSorteadoMs =
+      Number.isFinite(sorteado) && sorteado > 0 ? sorteado : null;
   }
 
   diaDoRitmo = hoje;
 
   console.log(
     `[ritmo] retomando: ${recentes.length} envio(s) na ultima hora, ` +
-      `${telefonesAtendidosNaSessao.size} telefone(s) ja atendidos hoje.`,
+      `${telefonesAtendidosNaSessao.size} telefone(s) ja atendidos hoje ` +
+      `(${boasVindasDoDia.size} de ${TETO_DIARIO_BOAS_VINDAS} boas-vindas).`,
   );
 }
 
@@ -998,8 +1060,58 @@ function registrarEnvioNaCadencia() {
   salvarRitmo();
 }
 
+function sortearIntervaloCampanhaMs() {
+  const [min, max] = INTERVALO_CAMPANHA_MINUTOS;
+  return Math.round(randomFloat(min, max) * 60 * 1000);
+}
+
+// Segura a proxima mensagem de campanha ate completar o intervalo sorteado
+// desde a ultima. Retorna false se a janela fechou ou pediram parada no meio.
+async function esperarIntervaloEntreCampanhas() {
+  if (!ultimoEnvioCampanhaEm) return true;
+
+  if (!intervaloCampanhaSorteadoMs) {
+    intervaloCampanhaSorteadoMs = sortearIntervaloCampanhaMs();
+    salvarRitmo();
+  }
+
+  const falta = ultimoEnvioCampanhaEm + intervaloCampanhaSorteadoMs - Date.now();
+  if (falta <= 0) return true;
+
+  console.log(
+    `Intervalo sorteado entre campanhas: ${formatDuration(intervaloCampanhaSorteadoMs)} desde a ultima.`,
+  );
+  return esperarSeAindaDentroDaJanela(falta, "Esperando o intervalo entre campanhas");
+}
+
+function registrarEnvioDeCampanha(msg, telefone) {
+  ultimoEnvioCampanhaEm = Date.now();
+  intervaloCampanhaSorteadoMs = sortearIntervaloCampanhaMs();
+
+  if (msg.campaign_id === CAMPANHA_BOAS_VINDAS) {
+    boasVindasDoDia.add(telefone);
+  }
+
+  salvarRitmo();
+}
+
+// Boas-vindas so 2h depois do cadastro. Devolve o horario em que libera, ou
+// null se ja pode sair. Sem data de cadastro (conta apagada, por exemplo) nao
+// segura: e o mesmo comportamento de antes desta regra.
+function boasVindasLiberaEm(msg) {
+  if (msg.campaign_id !== CAMPANHA_BOAS_VINDAS) return null;
+
+  const cadastro = Date.parse(String(msg.cadastro_em || ""));
+  if (!Number.isFinite(cadastro)) return null;
+
+  const libera = cadastro + BOAS_VINDAS_HORAS_APOS_CADASTRO * 60 * 60 * 1000;
+  return Date.now() < libera ? new Date(libera) : null;
+}
+
 // Pausa que vale para qualquer envio: normal na maioria das vezes, longa a
 // cada punhado de mensagens. Retorna false se a janela fechou no meio.
+// Desde 25/11/2026 so as RESPOSTAS usam esta pausa; a campanha usa
+// esperarIntervaloEntreCampanhas.
 async function pausarEntreEnvios(motivo) {
   const perfil = cadenciaDaSessao();
 
@@ -1726,10 +1838,18 @@ function buscarMensagensPendentes(db) {
   return new Promise((resolve, reject) => {
     db.all(
       `
-      SELECT id, campaign_id, user_id, phone, message_text
-      FROM gold.whatsapp_message_queue
-      WHERE status = 'pending'
-      ORDER BY priority ASC, created_at ASC, id ASC
+      SELECT
+        q.id, q.campaign_id, q.user_id, q.phone, q.message_text,
+        -- Data do cadastro, para segurar as boas-vindas ate 2h depois.
+        -- Subconsulta (e nao JOIN) para nunca duplicar linha da fila.
+        (
+          SELECT max(p.created_at)
+          FROM silver.profiles AS p
+          WHERE p.id = q.user_id
+        ) AS cadastro_em
+      FROM gold.whatsapp_message_queue AS q
+      WHERE q.status = 'pending'
+      ORDER BY q.priority ASC, q.created_at ASC, q.id ASC
     `,
       (err, rows) => {
         if (err) reject(err);
@@ -3809,7 +3929,7 @@ function novaRodadaCampanha() {
     semConfirmacao: 0,
     falhas: [],
     adiadasPorPendencia: 0,
-    tetoAtingido: null,
+    tetosAtingidos: [],
   };
 }
 
@@ -3832,7 +3952,7 @@ function avisarResumoDaRodada(r) {
   // A linha do adiamento continua aparecendo no resumo; ela so deixou de ser
   // motivo para existir um resumo.
   const houveAcontecimento =
-    r.enviadas || r.semConfirmacao || r.falhas.length || r.tetoAtingido;
+    r.enviadas || r.semConfirmacao || r.falhas.length || r.tetosAtingidos.length;
 
   if (!houveAcontecimento) {
     return;
@@ -3871,10 +3991,8 @@ function avisarResumoDaRodada(r) {
     );
   }
 
-  if (r.tetoAtingido) {
-    linhas.push(
-      `Parei no teto do dia (${r.tetoAtingido} telefones). O resto da fila sai amanha.`,
-    );
+  for (const teto of r.tetosAtingidos) {
+    linhas.push(`Chegou no teto do dia (${teto}). O resto sai amanha.`);
   }
 
   const houveProblema = r.semConfirmacao > 0 || r.falhas.length > 0;
@@ -3916,7 +4034,6 @@ async function processarFilaInterno(sock, dw, feedbackDb) {
   // Perfil e contador compartilhados com as respostas, para que o ritmo
   // total do numero respeite os limites, e nao cada fluxo isoladamente.
   const perfilCadencia = cadenciaDaSessao();
-  const enviosUltimaHora = enviosUltimaHoraSessao;
 
   const totalFila = await contarPendentes(dw);
   console.log(`Fila total: ${totalFila} mensagens`);
@@ -3935,9 +4052,7 @@ async function processarFilaInterno(sock, dw, feedbackDb) {
     return false;
   }
 
-  const mensagens = await buscarMensagensPendentes(dw);
-
-  let index = 0;
+  let mensagens = await buscarMensagensPendentes(dw);
 
   if (!mensagens || mensagens.length === 0) {
     console.log("Fila vazia.");
@@ -3945,6 +4060,15 @@ async function processarFilaInterno(sock, dw, feedbackDb) {
   }
 
   let enviosComSucesso = 0;
+  const jaAvisadasComoRegistradas = new Set();
+
+  // A rodada nao passa uma vez so pela lista: depois de CADA envio ela rele a
+  // fila e recomeca do topo. Com 3 a 8 min entre mensagens, uma passada pode
+  // durar horas, e quem foi segurado no comeco (boas-vindas antes das 2h, por
+  // exemplo) so seria olhado de novo na rodada seguinte, que podia ser no
+  // outro dia. A rodada termina quando uma passada inteira nao envia nada.
+  passadas: while (true) {
+  let index = 0;
 
   for (const msg of mensagens) {
     if (pararSolicitado) {
@@ -3962,16 +4086,58 @@ async function processarFilaInterno(sock, dw, feedbackDb) {
     // seguidos e a meia-noite passa com ele de pe.
     garantirDiaAtualDoRitmo();
 
-    if (telefonesAtendidosNaSessao.size >= TETO_DIARIO_CAMPANHA) {
-      console.log(
-        `Teto diario atingido: ${telefonesAtendidosNaSessao.size} de ${TETO_DIARIO_CAMPANHA} telefones hoje. O resto da fila espera amanha.`,
-      );
-      rodadaCampanha.tetoAtingido = TETO_DIARIO_CAMPANHA;
-      return true;
+    index++;
+
+    // Tetos do dia, um para as boas-vindas e outro para o resto. Bater num
+    // deles PULA a mensagem (ela continua na fila, sai amanha), mas nao para
+    // a rodada: as outras campanhas seguem andando.
+    const ehBoasVindas = msg.campaign_id === CAMPANHA_BOAS_VINDAS;
+
+    if (ehBoasVindas && boasVindasDoDia.size >= TETO_DIARIO_BOAS_VINDAS) {
+      if (!tetosAvisadosNoDia.has("boas-vindas")) {
+        tetosAvisadosNoDia.add("boas-vindas");
+        console.log(
+          `Teto diario das boas-vindas atingido: ${boasVindasDoDia.size} de ${TETO_DIARIO_BOAS_VINDAS} hoje. As outras saem amanha a partir das ${CADENCE_CONFIG.sendingWindow.startHour}h.`,
+        );
+        rodadaCampanha.tetosAtingidos.push(
+          `boas-vindas: ${TETO_DIARIO_BOAS_VINDAS} hoje`,
+        );
+      }
+      continue;
     }
 
-    index++;
-    console.log(`[${index}/${mensagens.length}] Preparando envio`);
+    if (!ehBoasVindas && contarOutrasCampanhasDoDia() >= TETO_DIARIO_CAMPANHA) {
+      if (!tetosAvisadosNoDia.has("campanhas")) {
+        tetosAvisadosNoDia.add("campanhas");
+        console.log(
+          `Teto diario das outras campanhas atingido: ${contarOutrasCampanhasDoDia()} de ${TETO_DIARIO_CAMPANHA} telefones hoje. O resto espera amanha.`,
+        );
+        rodadaCampanha.tetosAtingidos.push(
+          `outras campanhas: ${TETO_DIARIO_CAMPANHA} telefones hoje`,
+        );
+      }
+      continue;
+    }
+
+    // As outras campanhas continuam comecando as 10h. A janela abre as 9h so
+    // por causa das boas-vindas.
+    if (!ehBoasVindas && new Date().getHours() < CAMPANHAS_A_PARTIR_DAS) {
+      continue;
+    }
+
+    // Boas-vindas so 2h depois do cadastro. Continua pendente e sai sozinha
+    // numa rodada seguinte (o ciclo volta a olhar a fila a cada poucos minutos).
+    const liberaEm = boasVindasLiberaEm(msg);
+    if (liberaEm) {
+      if (!jaAvisadasComoRegistradas.has(`libera:${msg.id}`)) {
+        jaAvisadasComoRegistradas.add(`libera:${msg.id}`);
+        console.log(
+          `Boas-vindas ${msg.id}: cadastro recente, libera as ${formatarTimestampLocal(liberaEm)}.`,
+        );
+      }
+      continue;
+    }
+
     try {
       const resultadoRegistrado = await buscarResultadoRegistrado(
         feedbackDb,
@@ -3979,11 +4145,18 @@ async function processarFilaInterno(sock, dw, feedbackDb) {
       );
 
       if (resultadoRegistrado) {
-        console.log(
-          `Mensagem ${msg.id} ja registrada no bot_feedback como ${resultadoRegistrado.status}; pulando para evitar duplicidade.`,
-        );
+        // Com a fila relida a cada envio, a mesma mensagem ja tratada passa
+        // aqui varias vezes na rodada: a linha sai so na primeira.
+        if (!jaAvisadasComoRegistradas.has(msg.id)) {
+          jaAvisadasComoRegistradas.add(msg.id);
+          console.log(
+            `Mensagem ${msg.id} ja registrada no bot_feedback como ${resultadoRegistrado.status}; pulando para evitar duplicidade.`,
+          );
+        }
         continue;
       }
+
+      console.log(`[${index}/${mensagens.length}] Preparando envio`);
 
       await processarRespostasPendentes(sock, feedbackDb);
 
@@ -4112,13 +4285,24 @@ async function processarFilaInterno(sock, dw, feedbackDb) {
         continue;
       }
 
-      const podeContinuarAposCooldown = await aplicarCooldownHorarioSeNecessario(
-        perfilCadencia,
-        enviosUltimaHora,
-      );
+      // No lugar do limite por hora (que ela nao quer) e do delay curto depois
+      // de cada envio: o intervalo sorteado de 3 a 8 min desde a ultima
+      // campanha. Fica aqui, depois de todas as checagens que pulam a
+      // mensagem, para nao esperar a toa por quem nem vai receber.
+      const podeContinuarAposIntervalo = await esperarIntervaloEntreCampanhas();
 
-      if (podeContinuarAposCooldown === false) {
+      if (podeContinuarAposIntervalo === false) {
         return true;
+      }
+
+      // A espera pode ter sido de 8 minutos: a pessoa pode ter escrito nesse
+      // meio tempo, e ai ela tem que ser respondida antes de receber campanha.
+      if (contatoComPendenciaAberta(numeroNormalizado)) {
+        console.log(
+          `Contato ${numeroNormalizado} escreveu durante o intervalo; campanha adiada.`,
+        );
+        rodadaCampanha.adiadasPorPendencia++;
+        continue;
       }
 
       console.log(
@@ -4187,6 +4371,7 @@ async function processarFilaInterno(sock, dw, feedbackDb) {
       telefonesAtendidosNaSessao.add(numeroNormalizado);
       enviosComSucesso++;
       registrarEnvioNaCadencia();
+      registrarEnvioDeCampanha(msg, numeroNormalizado);
       // Atualiza o retrato a cada envio, para os numeros no seu celular
       // acompanharem em tempo real (sem recalcular os candidatos, que e caro).
       await publicarEstadoDaFila(dw, false);
@@ -4207,10 +4392,10 @@ async function processarFilaInterno(sock, dw, feedbackDb) {
         `Texto enviado com sucesso: "${primeirasFrases(msg.message_text)}"`,
       );
 
-      if (index < mensagens.length) {
-        const continuar = await pausarEntreEnvios("campanha");
-        if (!continuar) return true;
-      }
+      // Sem pausa aqui: quem segura a proxima e o esperarIntervaloEntreCampanhas,
+      // logo antes do proximo envio. Rele a fila e recomeca do topo.
+      mensagens = await buscarMensagensPendentes(dw);
+      continue passadas;
     } catch (erro) {
       console.log("Erro ao enviar:", erro.message);
 
@@ -4266,6 +4451,10 @@ async function processarFilaInterno(sock, dw, feedbackDb) {
         if (!continuar) return true;
       }
     }
+  }
+
+  // Passada inteira sem envio: nada mais sai nesta rodada.
+  break;
   }
 
   return true;
