@@ -257,6 +257,14 @@ const BOAS_VINDAS_HORAS_APOS_CADASTRO = numeroDoAmbiente(
   2,
 );
 const TETO_DIARIO_BOAS_VINDAS = numeroDoAmbiente("TETO_DIARIO_BOAS_VINDAS", 40, 1);
+
+// Teto de NUMEROS NOVOS por dia, somando todas as campanhas (01/12/2026,
+// decisao da Luana: "limitar 20 mensagens para numeros novos por dia. So 20").
+// Numero novo = quem nunca escreveu pra gente (nenhuma linha em
+// incoming_messages). Em 26/11 o WhatsApp tirou o aparelho depois de 52
+// mensagens em 21h, todas para numeros que nunca tinham falado com a gente.
+// Quem ja escreveu alguma vez nao conta, e resposta nunca conta.
+const TETO_DIARIO_NUMEROS_NOVOS = numeroDoAmbiente("TETO_DIARIO_NUMEROS_NOVOS", 20, 1);
 const CAMPANHAS_A_PARTIR_DAS = numeroDoAmbiente("CAMPANHAS_A_PARTIR_DAS", 10);
 const INTERVALO_CAMPANHA_MINUTOS = (() => {
   const min = numeroDoAmbiente("INTERVALO_CAMPANHA_MIN_MINUTOS", 3, 1);
@@ -950,6 +958,10 @@ let diaDoRitmo = new Date().toISOString().slice(0, 10);
 // campanhas (TETO_DIARIO_CAMPANHA) nao pode ser comido pelas boas-vindas.
 const boasVindasDoDia = new Set();
 
+// Telefones que nunca tinham escrito pra gente e receberam campanha hoje. E o
+// que o TETO_DIARIO_NUMEROS_NOVOS conta.
+const numerosNovosDoDia = new Set();
+
 // Quando saiu a ultima mensagem de CAMPANHA, e quanto foi sorteado para a
 // proxima. Fica no ritmo.json: sem isso, um reinicio (o motor reinicia o bot a
 // cada rodada) liberaria a proxima mensagem na hora, encostada na anterior.
@@ -980,6 +992,7 @@ function garantirDiaAtualDoRitmo() {
   diaDoRitmo = hoje;
   telefonesAtendidosNaSessao.clear();
   boasVindasDoDia.clear();
+  numerosNovosDoDia.clear();
   tetosAvisadosNoDia.clear();
   salvarRitmo();
 }
@@ -991,6 +1004,7 @@ function salvarRitmo() {
       envios: enviosUltimaHoraSessao,
       telefonesDoDia: Array.from(telefonesAtendidosNaSessao),
       boasVindasDoDia: Array.from(boasVindasDoDia),
+      numerosNovosDoDia: Array.from(numerosNovosDoDia),
       ultimoEnvioCampanhaEm,
       intervaloCampanhaSorteadoMs,
     };
@@ -1033,6 +1047,10 @@ function carregarRitmo() {
     for (const telefone of dados.boasVindasDoDia || []) {
       boasVindasDoDia.add(telefone);
     }
+
+    for (const telefone of dados.numerosNovosDoDia || []) {
+      numerosNovosDoDia.add(telefone);
+    }
   }
 
   // O intervalo vale atravessando o dia e o reinicio: o que importa e o tempo
@@ -1050,8 +1068,33 @@ function carregarRitmo() {
   console.log(
     `[ritmo] retomando: ${recentes.length} envio(s) na ultima hora, ` +
       `${telefonesAtendidosNaSessao.size} telefone(s) ja atendidos hoje ` +
-      `(${boasVindasDoDia.size} de ${TETO_DIARIO_BOAS_VINDAS} boas-vindas).`,
+      `(${boasVindasDoDia.size} de ${TETO_DIARIO_BOAS_VINDAS} boas-vindas; ` +
+      `${numerosNovosDoDia.size} de ${TETO_DIARIO_NUMEROS_NOVOS} numeros novos).`,
   );
+}
+
+// Numero novo = nunca escreveu pra gente. Compara os 8 ultimos digitos porque
+// o mesmo telefone aparece com e sem o nono digito e com e sem o 55. Se a
+// consulta falhar, trata como NOVO: na duvida, conta no teto.
+async function jaEscreveuPraGente(feedbackDb, telefone) {
+  const final = String(telefone || "").replace(/\D/g, "").slice(-8);
+  if (final.length < 8) return false;
+
+  try {
+    const linhas = await consultarSql(
+      feedbackDb,
+      `SELECT 1 FROM incoming_messages
+       WHERE right(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'), 8) = ?
+       LIMIT 1`,
+      final,
+    );
+    return linhas.length > 0;
+  } catch (erro) {
+    console.log(
+      `[teto] nao consegui ver se ${telefone} ja escreveu; contando como numero novo: ${erro?.message || erro}`,
+    );
+    return false;
+  }
 }
 
 function registrarEnvioNaCadencia() {
@@ -4272,6 +4315,24 @@ async function processarFilaInterno(sock, dw, feedbackDb) {
         continue;
       }
 
+      // Teto de numeros novos do dia. Vem ANTES de verificarNumeroWhatsApp: a
+      // propria consulta "esse numero tem WhatsApp?" ja e um contato com
+      // numero desconhecido, e nao deve acontecer depois do teto batido.
+      const numeroNovo = !(await jaEscreveuPraGente(feedbackDb, numeroNormalizado));
+
+      if (numeroNovo && numerosNovosDoDia.size >= TETO_DIARIO_NUMEROS_NOVOS) {
+        if (!tetosAvisadosNoDia.has("numeros-novos")) {
+          tetosAvisadosNoDia.add("numeros-novos");
+          console.log(
+            `Teto diario de numeros novos atingido: ${numerosNovosDoDia.size} de ${TETO_DIARIO_NUMEROS_NOVOS} hoje. O resto espera amanha.`,
+          );
+          rodadaCampanha.tetosAtingidos.push(
+            `numeros novos: ${TETO_DIARIO_NUMEROS_NOVOS} hoje`,
+          );
+        }
+        continue;
+      }
+
       const jid = await verificarNumeroWhatsApp(sockAtivo(sock), numeroNormalizado);
 
       if (!jid) {
@@ -4369,6 +4430,7 @@ async function processarFilaInterno(sock, dw, feedbackDb) {
       }
 
       telefonesAtendidosNaSessao.add(numeroNormalizado);
+      if (numeroNovo) numerosNovosDoDia.add(numeroNormalizado);
       enviosComSucesso++;
       registrarEnvioNaCadencia();
       registrarEnvioDeCampanha(msg, numeroNormalizado);
